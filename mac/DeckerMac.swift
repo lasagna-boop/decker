@@ -12,11 +12,28 @@ private let expoProbeURL = URL(string: "http://127.0.0.1:\(expoPort)")!
 
 /// Agent talks here so mouse events are posted by DeckerMac itself (Accessibility).
 /// Line protocol: `ping` | `move dx dy` | `click left|right` | `scroll n`
+///
+/// Keep a long-lived TCP connection: opening a socket per move was causing edge lag.
+/// Move posting follows Barrier: warp + HID mouseMoved, with suppression interval 0 so
+/// menu bar / Dock still see edge motion.
 final class PointerBridge {
   private var listener: NWListener?
   private let queue = DispatchQueue(label: "com.decker.mac.pointer")
   private var tracked = CGPoint.zero
   private var hasTracked = false
+  private let source: CGEventSource? = {
+    let src = CGEventSource(stateID: .combinedSessionState)
+    src?.localEventsSuppressionInterval = 0
+    src?.setLocalEventsFilterDuringSuppressionState(
+      [.permitLocalMouseEvents, .permitLocalKeyboardEvents, .permitSystemDefinedEvents],
+      state: .eventSuppressionStateSuppressionInterval
+    )
+    src?.setLocalEventsFilterDuringSuppressionState(
+      [.permitLocalMouseEvents, .permitLocalKeyboardEvents, .permitSystemDefinedEvents],
+      state: .eventSuppressionStateRemoteMouseDrag
+    )
+    return src
+  }()
 
   func start() {
     do {
@@ -74,27 +91,30 @@ final class PointerBridge {
   private func handleLine(_ line: String) -> String {
     let parts = line.split(whereSeparator: { $0.isWhitespace }).map(String.init)
     guard let cmd = parts.first?.lowercased() else { return "ERR empty" }
-    switch cmd {
-    case "ping":
-      return "OK"
-    case "move":
-      guard parts.count >= 3, let dx = Int(parts[1]), let dy = Int(parts[2]) else {
-        return "ERR usage: move dx dy"
+    // HID posts must run on the main thread or the cursor / edge UI can ignore them.
+    return DispatchQueue.main.sync {
+      switch cmd {
+      case "ping":
+        return "OK"
+      case "move":
+        guard parts.count >= 3, let dx = Int(parts[1]), let dy = Int(parts[2]) else {
+          return "ERR usage: move dx dy"
+        }
+        postMove(dx: dx, dy: dy)
+        return "OK"
+      case "click":
+        let button = (parts.count >= 2 ? parts[1] : "left").lowercased()
+        postClick(right: button == "right")
+        return "OK"
+      case "scroll":
+        guard parts.count >= 2, let lines = Int(parts[1]) else {
+          return "ERR usage: scroll n"
+        }
+        postScroll(lines: lines)
+        return "OK"
+      default:
+        return "ERR unknown \(cmd)"
       }
-      postMove(dx: dx, dy: dy)
-      return "OK"
-    case "click":
-      let button = (parts.count >= 2 ? parts[1] : "left").lowercased()
-      postClick(right: button == "right")
-      return "OK"
-    case "scroll":
-      guard parts.count >= 2, let lines = Int(parts[1]) else {
-        return "ERR usage: scroll n"
-      }
-      postScroll(lines: lines)
-      return "OK"
-    default:
-      return "ERR unknown \(cmd)"
     }
   }
 
@@ -130,22 +150,23 @@ final class PointerBridge {
     }
   }
 
-  private func eventSource() -> CGEventSource? {
-    guard let source = CGEventSource(stateID: .hidSystemState) else { return nil }
-    source.localEventsSuppressionInterval = 0
-    return source
-  }
-
   private func postMouseMoved(at loc: CGPoint, dx: Int, dy: Int) {
-    guard let move = CGEvent(
-      mouseEventSource: eventSource(),
-      mouseType: .mouseMoved,
-      mouseCursorPosition: loc,
-      mouseButton: .left
-    ) else { return }
-    move.setIntegerValueField(.mouseEventDeltaX, value: Int64(dx))
-    move.setIntegerValueField(.mouseEventDeltaY, value: Int64(dy))
-    move.post(tap: .cghidEventTap)
+    // NULL source matches Barrier; also try our configured source.
+    let sources: [CGEventSource?] = [nil, source]
+    for src in sources {
+      guard let move = CGEvent(
+        mouseEventSource: src,
+        mouseType: .mouseMoved,
+        mouseCursorPosition: loc,
+        mouseButton: .left
+      ) else { continue }
+      move.setIntegerValueField(.mouseEventDeltaX, value: Int64(dx))
+      move.setIntegerValueField(.mouseEventDeltaY, value: Int64(dy))
+      move.setDoubleValueField(.mouseEventDeltaX, value: Double(dx))
+      move.setDoubleValueField(.mouseEventDeltaY, value: Double(dy))
+      move.post(tap: .cghidEventTap)
+      return
+    }
   }
 
   private func postMove(dx: Int, dy: Int) {
@@ -156,45 +177,32 @@ final class PointerBridge {
     tracked.y += CGFloat(dy)
     tracked = clampToDisplays(tracked)
 
-    let edgeSlack: CGFloat = 8
-    let atTop = tracked.y <= bounds.minY + edgeSlack
-    let atBottom = tracked.y >= bounds.maxY - 0.5 - edgeSlack
+    // Pin exactly to the pixel that triggers auto-hide chrome.
+    let atTop = tracked.y <= bounds.minY + 1
+    let atBottom = tracked.y >= bounds.maxY - 1.5
     if atTop { tracked.y = bounds.minY }
-    if atBottom { tracked.y = bounds.maxY - 0.5 }
+    if atBottom { tracked.y = bounds.maxY - 1 }
 
-    // CGWarp suppresses menu bar / Dock auto-show — never warp on the edge.
-    if atTop || atBottom {
-      postMouseMoved(at: tracked, dx: dx, dy: dy)
-      if atTop && dy <= 0 {
-        postMouseMoved(at: tracked, dx: 0, dy: -3)
-        usleep(1_500)
-        postMouseMoved(at: tracked, dx: 0, dy: -3)
-      } else if atBottom && dy >= 0 {
-        postMouseMoved(at: tracked, dx: 0, dy: 3)
-        usleep(1_500)
-        postMouseMoved(at: tracked, dx: 0, dy: 3)
-      }
-    } else {
-      CGWarpMouseCursorPosition(tracked)
-      postMouseMoved(at: tracked, dx: dx, dy: dy)
-    }
+    // Always warp so the on-screen cursor stays in sync (event-only from a
+    // background queue previously stuck ~50px shy of the edge → lag + no Dock).
+    CGWarpMouseCursorPosition(tracked)
+    var eventDy = dy
+    if atTop, dy <= 0 { eventDy = min(dy, -1) }
+    if atBottom, dy >= 0 { eventDy = max(dy, 1) }
+    postMouseMoved(at: tracked, dx: dx, dy: eventDy)
   }
 
   private func postClick(right: Bool) {
     ensureTracked()
     tracked = clampToDisplays(tracked)
-    let bounds = displayBoundsUnion()
-    let atEdge = tracked.y <= bounds.minY + 1 || tracked.y >= bounds.maxY - 1.5
-    if !atEdge {
-      CGWarpMouseCursorPosition(tracked)
-    }
+    CGWarpMouseCursorPosition(tracked)
     postMouseMoved(at: tracked, dx: 0, dy: 0)
 
     let button: CGMouseButton = right ? .right : .left
     let downType: CGEventType = right ? .rightMouseDown : .leftMouseDown
     let upType: CGEventType = right ? .rightMouseUp : .leftMouseUp
     if let down = CGEvent(
-      mouseEventSource: eventSource(),
+      mouseEventSource: source,
       mouseType: downType,
       mouseCursorPosition: tracked,
       mouseButton: button
@@ -204,7 +212,7 @@ final class PointerBridge {
     }
     usleep(12_000)
     if let up = CGEvent(
-      mouseEventSource: eventSource(),
+      mouseEventSource: source,
       mouseType: upType,
       mouseCursorPosition: tracked,
       mouseButton: button
@@ -217,7 +225,7 @@ final class PointerBridge {
   private func postScroll(lines: Int) {
     guard lines != 0 else { return }
     if let event = CGEvent(
-      scrollWheelEvent2Source: eventSource(),
+      scrollWheelEvent2Source: source,
       units: .line,
       wheelCount: 1,
       wheel1: Int32(lines),

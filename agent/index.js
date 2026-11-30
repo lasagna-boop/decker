@@ -167,44 +167,107 @@ async function ensurePointerBinary() {
 let pointerQueue = Promise.resolve();
 const POINTER_BRIDGE_PORT = 4243;
 
-function runPointerBridge(commandLine) {
-  return new Promise((resolve, reject) => {
-    const net = require('net');
+/** Persistent TCP to DeckerMac — reconnecting per move made the edge feel laggy. */
+let bridgeSocket = null;
+let bridgeBuf = '';
+let bridgeWaiters = [];
+let bridgeConnecting = null;
+
+function rejectBridgeWaiters(err) {
+  const waiters = bridgeWaiters;
+  bridgeWaiters = [];
+  for (const w of waiters) {
+    clearTimeout(w.timer);
+    w.reject(err);
+  }
+}
+
+function dropBridge(err) {
+  if (bridgeSocket) {
+    bridgeSocket.removeAllListeners();
+    bridgeSocket.destroy();
+  }
+  bridgeSocket = null;
+  bridgeBuf = '';
+  bridgeConnecting = null;
+  rejectBridgeWaiters(err || new Error('pointer bridge closed'));
+}
+
+function ensureBridgeSocket() {
+  if (bridgeSocket && !bridgeSocket.destroyed) return Promise.resolve(bridgeSocket);
+  if (bridgeConnecting) return bridgeConnecting;
+  const net = require('net');
+  bridgeConnecting = new Promise((resolve, reject) => {
     const socket = net.createConnection({ host: '127.0.0.1', port: POINTER_BRIDGE_PORT });
-    let buf = '';
     const timer = setTimeout(() => {
       socket.destroy();
-      reject(new Error('pointer bridge timeout'));
-    }, 1500);
+      bridgeConnecting = null;
+      reject(new Error('pointer bridge connect timeout'));
+    }, 800);
     socket.setEncoding('utf8');
+    socket.setNoDelay(true);
     socket.on('connect', () => {
-      socket.write(`${commandLine}\n`);
+      clearTimeout(timer);
+      bridgeSocket = socket;
+      bridgeBuf = '';
+      bridgeConnecting = null;
+      resolve(socket);
     });
     socket.on('data', (chunk) => {
-      buf += chunk;
-      if (!buf.includes('\n')) return;
-      clearTimeout(timer);
-      socket.end();
-      const line = buf.split('\n')[0].trim();
-      if (line === 'OK' || line.startsWith('OK ')) resolve(line);
-      else reject(new Error(line || 'pointer bridge error'));
+      bridgeBuf += chunk;
+      while (true) {
+        const nl = bridgeBuf.indexOf('\n');
+        if (nl < 0) break;
+        const line = bridgeBuf.slice(0, nl).trim();
+        bridgeBuf = bridgeBuf.slice(nl + 1);
+        const waiter = bridgeWaiters.shift();
+        if (!waiter) continue;
+        clearTimeout(waiter.timer);
+        if (line === 'OK' || line.startsWith('OK ')) waiter.resolve(line);
+        else waiter.reject(new Error(line || 'pointer bridge error'));
+      }
     });
     socket.on('error', (error) => {
       clearTimeout(timer);
-      reject(error);
+      if (bridgeSocket === socket || bridgeConnecting) dropBridge(error);
+      else reject(error);
+    });
+    socket.on('close', () => {
+      if (bridgeSocket === socket) dropBridge(new Error('pointer bridge closed'));
     });
   });
+  return bridgeConnecting;
+}
+
+function runPointerBridge(commandLine) {
+  return ensureBridgeSocket().then(
+    (socket) =>
+      new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          dropBridge(new Error('pointer bridge timeout'));
+          reject(new Error('pointer bridge timeout'));
+        }, 1500);
+        bridgeWaiters.push({ resolve, reject, timer });
+        try {
+          socket.write(`${commandLine}\n`);
+        } catch (error) {
+          clearTimeout(timer);
+          bridgeWaiters.pop();
+          dropBridge(error);
+          reject(error);
+        }
+      })
+  );
 }
 
 async function runPointer(args) {
   const commandLine = args.map(String).join(' ');
   const job = async () => {
-    // Prefer DeckerMac bridge so HID events come from the trusted GUI app
-    // (needed for menu bar / Dock auto-show at screen edges).
+    // Prefer DeckerMac bridge so HID events come from the trusted GUI app.
     try {
       return await runPointerBridge(commandLine);
     } catch {
-      // Fall back when the Mac window app is not running.
+      dropBridge();
     }
     await ensurePointerBinary();
     const escaped = args.map((a) => String(a).replace(/"/g, '\\"'));
