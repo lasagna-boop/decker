@@ -1,18 +1,57 @@
 import CoreGraphics
 import Foundation
 
-func currentLocation() -> CGPoint {
+/// After CGWarp, CGEvent.location is often stale — track warps ourselves so
+/// clicks land where the cursor was drawn. Menu bar / Dock auto-show need the
+/// cursor on the *exact* display edge plus real mouseMoved HID events (warp alone
+/// is ignored by the auto-hide UI).
+var tracked = CGPoint.zero
+var hasTracked = false
+
+func readSystemLocation() -> CGPoint {
     CGEvent(source: nil)?.location ?? .zero
 }
 
-func moveMouse(dx: Int, dy: Int) {
-    guard dx != 0 || dy != 0 else { return }
-    var loc = currentLocation()
-    loc.x += CGFloat(dx)
-    loc.y += CGFloat(dy)
-    CGWarpMouseCursorPosition(loc)
+func eventSource() -> CGEventSource? {
+    guard let source = CGEventSource(stateID: .hidSystemState) else { return nil }
+    source.localEventsSuppressionInterval = 0
+    return source
+}
+
+func displayBoundsUnion() -> CGRect {
+    var displayCount: UInt32 = 0
+    CGGetActiveDisplayList(0, nil, &displayCount)
+    guard displayCount > 0 else { return CGDisplayBounds(CGMainDisplayID()) }
+    var displays = [CGDirectDisplayID](repeating: 0, count: Int(displayCount))
+    CGGetActiveDisplayList(displayCount, &displays, &displayCount)
+    var union = CGRect.null
+    for id in displays.prefix(Int(displayCount)) {
+        let bounds = CGDisplayBounds(id)
+        union = union.isNull ? bounds : union.union(bounds)
+    }
+    return union.isNull ? CGDisplayBounds(CGMainDisplayID()) : union
+}
+
+func clampToDisplays(_ point: CGPoint) -> CGPoint {
+    let bounds = displayBoundsUnion()
+    guard bounds.width > 0, bounds.height > 0 else { return point }
+    // Allow the exact top edge (y == minY) so menu bar auto-show can trigger.
+    return CGPoint(
+        x: min(max(point.x, bounds.minX), bounds.maxX - 0.5),
+        y: min(max(point.y, bounds.minY), bounds.maxY - 0.5)
+    )
+}
+
+func ensureTracked() {
+    if !hasTracked {
+        tracked = readSystemLocation()
+        hasTracked = true
+    }
+}
+
+func postMouseMoved(at loc: CGPoint) {
     guard let move = CGEvent(
-        mouseEventSource: nil,
+        mouseEventSource: eventSource(),
         mouseType: .mouseMoved,
         mouseCursorPosition: loc,
         mouseButton: .left
@@ -20,24 +59,60 @@ func moveMouse(dx: Int, dy: Int) {
     move.post(tap: .cghidEventTap)
 }
 
+func moveMouse(dx: Int, dy: Int) {
+    guard dx != 0 || dy != 0 else { return }
+    ensureTracked()
+    let bounds = displayBoundsUnion()
+    tracked.x += CGFloat(dx)
+    tracked.y += CGFloat(dy)
+    tracked = clampToDisplays(tracked)
+
+    // Snap onto the top/bottom edge strip — auto-hide menu bar / Dock only wake
+    // when the cursor is on that edge.
+    let edgeSlack: CGFloat = 6
+    if tracked.y <= bounds.minY + edgeSlack {
+        tracked.y = bounds.minY
+    } else if tracked.y >= bounds.maxY - 0.5 - edgeSlack {
+        tracked.y = bounds.maxY - 0.5
+    }
+
+    CGWarpMouseCursorPosition(tracked)
+    postMouseMoved(at: tracked)
+
+    // Extra HID moves on the menubar / Dock edge — warp alone won't reveal them.
+    if tracked.y <= bounds.minY + 0.5 || tracked.y >= bounds.maxY - 1 {
+        postMouseMoved(at: tracked)
+        usleep(3_000)
+        postMouseMoved(at: tracked)
+    }
+}
+
 func click(button: CGMouseButton) {
-    let loc = currentLocation()
+    ensureTracked()
+    tracked = clampToDisplays(tracked)
+    CGWarpMouseCursorPosition(tracked)
+    postMouseMoved(at: tracked)
+
     let downType: CGEventType = button == .right ? .rightMouseDown : .leftMouseDown
     let upType: CGEventType = button == .right ? .rightMouseUp : .leftMouseUp
+
     if let down = CGEvent(
-        mouseEventSource: nil,
+        mouseEventSource: eventSource(),
         mouseType: downType,
-        mouseCursorPosition: loc,
+        mouseCursorPosition: tracked,
         mouseButton: button
     ) {
+        down.setIntegerValueField(.mouseEventClickState, value: 1)
         down.post(tap: .cghidEventTap)
     }
+    usleep(12_000)
     if let up = CGEvent(
-        mouseEventSource: nil,
+        mouseEventSource: eventSource(),
         mouseType: upType,
-        mouseCursorPosition: loc,
+        mouseCursorPosition: tracked,
         mouseButton: button
     ) {
+        up.setIntegerValueField(.mouseEventClickState, value: 1)
         up.post(tap: .cghidEventTap)
     }
 }
@@ -45,7 +120,7 @@ func click(button: CGMouseButton) {
 func scroll(lines: Int) {
     guard lines != 0 else { return }
     guard let event = CGEvent(
-        scrollWheelEvent2Source: nil,
+        scrollWheelEvent2Source: eventSource(),
         units: .line,
         wheelCount: 1,
         wheel1: Int32(lines),

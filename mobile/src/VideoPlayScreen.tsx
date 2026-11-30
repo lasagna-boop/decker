@@ -110,6 +110,7 @@ export function VideoPlayScreen({
             sensitivity={trackpadSensitivity}
             onMove={onPointerMove}
             onTap={() => onAction('pointer-click-left')}
+            onRightTap={() => onAction('pointer-click-right')}
             style={styles.touchPad}
           />
           <View style={styles.pointerRow}>
