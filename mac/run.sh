@@ -11,6 +11,7 @@ RESOURCES="$CONTENTS/Resources"
 PLIST="$CONTENTS/Info.plist"
 ICON_ICNS="$MAC_DIR/assets/AppIcon.icns"
 ICON_PNG="$MAC_DIR/assets/icon-1024.png"
+BUNDLE_ID="com.decker.mac"
 
 export DECKER_ROOT="$ROOT_DIR"
 
@@ -20,7 +21,8 @@ swiftc -O -parse-as-library \
   -o "$BIN" \
   "$MAC_DIR/DeckerMac.swift"
 
-rm -rf "$APP_DIR"
+# Update the .app in place — recreating the bundle path every time breaks
+# macOS Accessibility TCC binding for ad-hoc apps.
 mkdir -p "$MACOS_DIR" "$RESOURCES"
 cp "$BIN" "$MACOS_DIR/DeckerMac"
 chmod +x "$MACOS_DIR/DeckerMac"
@@ -42,11 +44,11 @@ cat > "$PLIST" <<EOF
   <key>CFBundleDisplayName</key>
   <string>Decker</string>
   <key>CFBundleIdentifier</key>
-  <string>com.decker.mac</string>
+  <string>${BUNDLE_ID}</string>
   <key>CFBundleVersion</key>
-  <string>0.1.1</string>
+  <string>0.1.3</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.1.1</string>
+  <string>0.1.3</string>
   <key>CFBundleExecutable</key>
   <string>DeckerMac</string>
   <key>CFBundlePackageType</key>
@@ -63,10 +65,29 @@ cat > "$PLIST" <<EOF
 </plist>
 EOF
 
-pkill -x DeckerMac 2>/dev/null || true
-sleep 0.3
+echo "Signing ${BUNDLE_ID}…"
+codesign --force --deep --sign - --identifier "$BUNDLE_ID" "$APP_DIR"
+xattr -dr com.apple.quarantine "$APP_DIR" 2>/dev/null || true
 
-# Drop Dock icon cache for this bundle path (best-effort)
-touch "$APP_DIR"
+# Free ports so the window app can own agent + Expo
+pkill -x DeckerMac 2>/dev/null || true
+pkill -f 'expo start' 2>/dev/null || true
+pkill -f '/Users/stevie/Decker/agent/index.js' 2>/dev/null || true
+lsof -tiTCP:4242 -sTCP:LISTEN 2>/dev/null | xargs kill -9 2>/dev/null || true
+lsof -tiTCP:8081 -sTCP:LISTEN 2>/dev/null | xargs kill -9 2>/dev/null || true
+sleep 0.4
+
 echo "Opening Decker window…"
 open "$APP_DIR"
+
+cat <<'TIP'
+
+Decker Mac window:
+  • Start everything / Restart / Stop
+  • Shows exp://IP:8081 for Expo Go
+  • Logs: ~/Library/Logs/decker-mac-agent.log
+          ~/Library/Logs/decker-mac-expo.log
+
+Phone Settings (trackpad sensitivity): hamburger menu → Settings
+
+TIP
