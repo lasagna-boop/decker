@@ -18,6 +18,7 @@ export DECKER_ROOT="$ROOT_DIR"
 echo "Building DeckerMac…"
 swiftc -O -parse-as-library \
   -framework AppKit \
+  -framework Network \
   -o "$BIN" \
   "$MAC_DIR/DeckerMac.swift"
 

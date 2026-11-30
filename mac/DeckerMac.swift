@@ -1,10 +1,233 @@
 import AppKit
+import ApplicationServices
+import CoreGraphics
 import Foundation
+import Network
 
 private let agentPort = 4242
 private let expoPort = 8081
+private let pointerBridgePort: NWEndpoint.Port = 4243
 private let agentHealthURL = URL(string: "http://127.0.0.1:\(agentPort)/health")!
 private let expoProbeURL = URL(string: "http://127.0.0.1:\(expoPort)")!
+
+/// Agent talks here so mouse events are posted by DeckerMac itself (Accessibility).
+/// Line protocol: `ping` | `move dx dy` | `click left|right` | `scroll n`
+final class PointerBridge {
+  private var listener: NWListener?
+  private let queue = DispatchQueue(label: "com.decker.mac.pointer")
+  private var tracked = CGPoint.zero
+  private var hasTracked = false
+
+  func start() {
+    do {
+      let listener = try NWListener(using: .tcp, on: pointerBridgePort)
+      listener.newConnectionHandler = { [weak self] connection in
+        self?.handle(connection)
+      }
+      listener.start(queue: queue)
+      self.listener = listener
+    } catch {
+      NSLog("Decker pointer bridge listen error: \(error)")
+    }
+  }
+
+  func stop() {
+    listener?.cancel()
+    listener = nil
+  }
+
+  private func handle(_ connection: NWConnection) {
+    connection.start(queue: queue)
+    receive(on: connection, buffer: Data())
+  }
+
+  private func receive(on connection: NWConnection, buffer: Data) {
+    connection.receive(minimumIncompleteLength: 1, maximumLength: 2048) { [weak self] data, _, isComplete, error in
+      guard let self else { return }
+      if error != nil {
+        connection.cancel()
+        return
+      }
+      var next = buffer
+      if let data, !data.isEmpty { next.append(data) }
+      while let range = next.range(of: Data([0x0A])) {
+        let lineData = next.subdata(in: next.startIndex..<range.lowerBound)
+        next.removeSubrange(next.startIndex...range.lowerBound)
+        let line = String(data: lineData, encoding: .utf8)?
+          .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !line.isEmpty {
+          let reply = self.handleLine(line)
+          connection.send(
+            content: (reply + "\n").data(using: .utf8),
+            completion: .contentProcessed { _ in }
+          )
+        }
+      }
+      if isComplete {
+        connection.cancel()
+        return
+      }
+      self.receive(on: connection, buffer: next)
+    }
+  }
+
+  private func handleLine(_ line: String) -> String {
+    let parts = line.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+    guard let cmd = parts.first?.lowercased() else { return "ERR empty" }
+    switch cmd {
+    case "ping":
+      return "OK"
+    case "move":
+      guard parts.count >= 3, let dx = Int(parts[1]), let dy = Int(parts[2]) else {
+        return "ERR usage: move dx dy"
+      }
+      postMove(dx: dx, dy: dy)
+      return "OK"
+    case "click":
+      let button = (parts.count >= 2 ? parts[1] : "left").lowercased()
+      postClick(right: button == "right")
+      return "OK"
+    case "scroll":
+      guard parts.count >= 2, let lines = Int(parts[1]) else {
+        return "ERR usage: scroll n"
+      }
+      postScroll(lines: lines)
+      return "OK"
+    default:
+      return "ERR unknown \(cmd)"
+    }
+  }
+
+  private func readSystemLocation() -> CGPoint {
+    CGEvent(source: nil)?.location ?? .zero
+  }
+
+  private func displayBoundsUnion() -> CGRect {
+    var union = CGRect.null
+    for screen in NSScreen.screens {
+      guard
+        let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
+      else { continue }
+      let bounds = CGDisplayBounds(CGDirectDisplayID(num.uint32Value))
+      union = union.isNull ? bounds : union.union(bounds)
+    }
+    return union.isNull ? CGDisplayBounds(CGMainDisplayID()) : union
+  }
+
+  private func clampToDisplays(_ point: CGPoint) -> CGPoint {
+    let bounds = displayBoundsUnion()
+    guard bounds.width > 0, bounds.height > 0 else { return point }
+    return CGPoint(
+      x: min(max(point.x, bounds.minX), bounds.maxX - 0.5),
+      y: min(max(point.y, bounds.minY), bounds.maxY - 0.5)
+    )
+  }
+
+  private func ensureTracked() {
+    if !hasTracked {
+      tracked = readSystemLocation()
+      hasTracked = true
+    }
+  }
+
+  private func eventSource() -> CGEventSource? {
+    guard let source = CGEventSource(stateID: .hidSystemState) else { return nil }
+    source.localEventsSuppressionInterval = 0
+    return source
+  }
+
+  private func postMouseMoved(at loc: CGPoint, dx: Int, dy: Int) {
+    guard let move = CGEvent(
+      mouseEventSource: eventSource(),
+      mouseType: .mouseMoved,
+      mouseCursorPosition: loc,
+      mouseButton: .left
+    ) else { return }
+    move.setIntegerValueField(.mouseEventDeltaX, value: Int64(dx))
+    move.setIntegerValueField(.mouseEventDeltaY, value: Int64(dy))
+    move.post(tap: .cghidEventTap)
+  }
+
+  private func postMove(dx: Int, dy: Int) {
+    guard dx != 0 || dy != 0 else { return }
+    ensureTracked()
+    let bounds = displayBoundsUnion()
+    tracked.x += CGFloat(dx)
+    tracked.y += CGFloat(dy)
+    tracked = clampToDisplays(tracked)
+
+    let edgeSlack: CGFloat = 8
+    let atTop = tracked.y <= bounds.minY + edgeSlack
+    let atBottom = tracked.y >= bounds.maxY - 0.5 - edgeSlack
+    if atTop { tracked.y = bounds.minY }
+    if atBottom { tracked.y = bounds.maxY - 0.5 }
+
+    // CGWarp suppresses menu bar / Dock auto-show — never warp on the edge.
+    if atTop || atBottom {
+      postMouseMoved(at: tracked, dx: dx, dy: dy)
+      if atTop && dy <= 0 {
+        postMouseMoved(at: tracked, dx: 0, dy: -3)
+        usleep(1_500)
+        postMouseMoved(at: tracked, dx: 0, dy: -3)
+      } else if atBottom && dy >= 0 {
+        postMouseMoved(at: tracked, dx: 0, dy: 3)
+        usleep(1_500)
+        postMouseMoved(at: tracked, dx: 0, dy: 3)
+      }
+    } else {
+      CGWarpMouseCursorPosition(tracked)
+      postMouseMoved(at: tracked, dx: dx, dy: dy)
+    }
+  }
+
+  private func postClick(right: Bool) {
+    ensureTracked()
+    tracked = clampToDisplays(tracked)
+    let bounds = displayBoundsUnion()
+    let atEdge = tracked.y <= bounds.minY + 1 || tracked.y >= bounds.maxY - 1.5
+    if !atEdge {
+      CGWarpMouseCursorPosition(tracked)
+    }
+    postMouseMoved(at: tracked, dx: 0, dy: 0)
+
+    let button: CGMouseButton = right ? .right : .left
+    let downType: CGEventType = right ? .rightMouseDown : .leftMouseDown
+    let upType: CGEventType = right ? .rightMouseUp : .leftMouseUp
+    if let down = CGEvent(
+      mouseEventSource: eventSource(),
+      mouseType: downType,
+      mouseCursorPosition: tracked,
+      mouseButton: button
+    ) {
+      down.setIntegerValueField(.mouseEventClickState, value: 1)
+      down.post(tap: .cghidEventTap)
+    }
+    usleep(12_000)
+    if let up = CGEvent(
+      mouseEventSource: eventSource(),
+      mouseType: upType,
+      mouseCursorPosition: tracked,
+      mouseButton: button
+    ) {
+      up.setIntegerValueField(.mouseEventClickState, value: 1)
+      up.post(tap: .cghidEventTap)
+    }
+  }
+
+  private func postScroll(lines: Int) {
+    guard lines != 0 else { return }
+    if let event = CGEvent(
+      scrollWheelEvent2Source: eventSource(),
+      units: .line,
+      wheelCount: 1,
+      wheel1: Int32(lines),
+      wheel2: 0,
+      wheel3: 0
+    ) {
+      event.post(tap: .cghidEventTap)
+    }
+  }
+}
 
 private enum Palette {
   static let bg = NSColor(calibratedRed: 0.07, green: 0.07, blue: 0.08, alpha: 1)
@@ -35,6 +258,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
   private var startedAgentByUs = false
   private var startedExpoByUs = false
   private var pollTimer: Timer?
+  private let pointerBridge = PointerBridge()
 
   private var macName = "Mac"
   private var localIP = "—"
@@ -77,6 +301,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
   func applicationDidFinishLaunching(_ notification: Notification) {
     applyAppIcon()
+    promptAccessibilityQuietly()
+    pointerBridge.start()
     buildWindow()
     startEverything()
     refreshStatus()
@@ -110,6 +336,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
   func applicationWillTerminate(_ notification: Notification) {
     pollTimer?.invalidate()
+    pointerBridge.stop()
     stopEverything(killOrphans: true)
   }
 
@@ -605,6 +832,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
       }
     }
     return address
+  }
+
+  private func promptAccessibilityQuietly() {
+    if AXIsProcessTrusted() { return }
+    let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+    _ = AXIsProcessTrustedWithOptions(opts)
   }
 
   private func presentAlert(title: String, message: String) {

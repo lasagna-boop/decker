@@ -165,11 +165,51 @@ async function ensurePointerBinary() {
 }
 
 let pointerQueue = Promise.resolve();
+const POINTER_BRIDGE_PORT = 4243;
+
+function runPointerBridge(commandLine) {
+  return new Promise((resolve, reject) => {
+    const net = require('net');
+    const socket = net.createConnection({ host: '127.0.0.1', port: POINTER_BRIDGE_PORT });
+    let buf = '';
+    const timer = setTimeout(() => {
+      socket.destroy();
+      reject(new Error('pointer bridge timeout'));
+    }, 1500);
+    socket.setEncoding('utf8');
+    socket.on('connect', () => {
+      socket.write(`${commandLine}\n`);
+    });
+    socket.on('data', (chunk) => {
+      buf += chunk;
+      if (!buf.includes('\n')) return;
+      clearTimeout(timer);
+      socket.end();
+      const line = buf.split('\n')[0].trim();
+      if (line === 'OK' || line.startsWith('OK ')) resolve(line);
+      else reject(new Error(line || 'pointer bridge error'));
+    });
+    socket.on('error', (error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
+  });
+}
 
 async function runPointer(args) {
-  await ensurePointerBinary();
-  const escaped = args.map((a) => String(a).replace(/"/g, '\\"'));
-  const job = () => shell(`"${POINTER_BIN}" ${escaped.join(' ')}`);
+  const commandLine = args.map(String).join(' ');
+  const job = async () => {
+    // Prefer DeckerMac bridge so HID events come from the trusted GUI app
+    // (needed for menu bar / Dock auto-show at screen edges).
+    try {
+      return await runPointerBridge(commandLine);
+    } catch {
+      // Fall back when the Mac window app is not running.
+    }
+    await ensurePointerBinary();
+    const escaped = args.map((a) => String(a).replace(/"/g, '\\"'));
+    return shell(`"${POINTER_BIN}" ${escaped.join(' ')}`);
+  };
   // Serialize moves/clicks so relative warps don't race.
   pointerQueue = pointerQueue.then(job, job);
   return pointerQueue;

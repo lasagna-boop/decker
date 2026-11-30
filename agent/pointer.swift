@@ -1,10 +1,9 @@
 import CoreGraphics
 import Foundation
 
-/// After CGWarp, CGEvent.location is often stale — track warps ourselves so
-/// clicks land where the cursor was drawn. Menu bar / Dock auto-show need the
-/// cursor on the *exact* display edge plus real mouseMoved HID events (warp alone
-/// is ignored by the auto-hide UI).
+/// Track cursor ourselves: after CGWarp, CGEvent.location is often stale.
+/// Critical: CGWarp suppresses menu bar / Dock auto-show. Near the top/bottom
+/// edge we must NOT warp — only post HID mouseMoved with delta fields.
 var tracked = CGPoint.zero
 var hasTracked = false
 
@@ -35,7 +34,6 @@ func displayBoundsUnion() -> CGRect {
 func clampToDisplays(_ point: CGPoint) -> CGPoint {
     let bounds = displayBoundsUnion()
     guard bounds.width > 0, bounds.height > 0 else { return point }
-    // Allow the exact top edge (y == minY) so menu bar auto-show can trigger.
     return CGPoint(
         x: min(max(point.x, bounds.minX), bounds.maxX - 0.5),
         y: min(max(point.y, bounds.minY), bounds.maxY - 0.5)
@@ -49,13 +47,16 @@ func ensureTracked() {
     }
 }
 
-func postMouseMoved(at loc: CGPoint) {
+func postMouseMoved(at loc: CGPoint, dx: Int, dy: Int) {
     guard let move = CGEvent(
         mouseEventSource: eventSource(),
         mouseType: .mouseMoved,
         mouseCursorPosition: loc,
         mouseButton: .left
     ) else { return }
+    // Real mice set deltas — edge UI (menu bar / Dock) keys off these.
+    move.setIntegerValueField(.mouseEventDeltaX, value: Int64(dx))
+    move.setIntegerValueField(.mouseEventDeltaY, value: Int64(dy))
     move.post(tap: .cghidEventTap)
 }
 
@@ -67,31 +68,41 @@ func moveMouse(dx: Int, dy: Int) {
     tracked.y += CGFloat(dy)
     tracked = clampToDisplays(tracked)
 
-    // Snap onto the top/bottom edge strip — auto-hide menu bar / Dock only wake
-    // when the cursor is on that edge.
-    let edgeSlack: CGFloat = 6
-    if tracked.y <= bounds.minY + edgeSlack {
-        tracked.y = bounds.minY
-    } else if tracked.y >= bounds.maxY - 0.5 - edgeSlack {
-        tracked.y = bounds.maxY - 0.5
-    }
+    let edgeSlack: CGFloat = 8
+    let atTop = tracked.y <= bounds.minY + edgeSlack
+    let atBottom = tracked.y >= bounds.maxY - 0.5 - edgeSlack
+    if atTop { tracked.y = bounds.minY }
+    if atBottom { tracked.y = bounds.maxY - 0.5 }
 
-    CGWarpMouseCursorPosition(tracked)
-    postMouseMoved(at: tracked)
-
-    // Extra HID moves on the menubar / Dock edge — warp alone won't reveal them.
-    if tracked.y <= bounds.minY + 0.5 || tracked.y >= bounds.maxY - 1 {
-        postMouseMoved(at: tracked)
-        usleep(3_000)
-        postMouseMoved(at: tracked)
+    if atTop || atBottom {
+        // Do NOT CGWarp here — warp suppresses menu bar / Dock reveal.
+        postMouseMoved(at: tracked, dx: dx, dy: dy)
+        // Keep "pushing" into the auto-hide edge.
+        if atTop && dy <= 0 {
+            postMouseMoved(at: tracked, dx: 0, dy: -3)
+            usleep(1_500)
+            postMouseMoved(at: tracked, dx: 0, dy: -3)
+        } else if atBottom && dy >= 0 {
+            postMouseMoved(at: tracked, dx: 0, dy: 3)
+            usleep(1_500)
+            postMouseMoved(at: tracked, dx: 0, dy: 3)
+        }
+    } else {
+        CGWarpMouseCursorPosition(tracked)
+        postMouseMoved(at: tracked, dx: dx, dy: dy)
     }
 }
 
 func click(button: CGMouseButton) {
     ensureTracked()
     tracked = clampToDisplays(tracked)
-    CGWarpMouseCursorPosition(tracked)
-    postMouseMoved(at: tracked)
+    // Prefer event-only near edges; otherwise warp+event.
+    let bounds = displayBoundsUnion()
+    let atEdge = tracked.y <= bounds.minY + 1 || tracked.y >= bounds.maxY - 1.5
+    if !atEdge {
+        CGWarpMouseCursorPosition(tracked)
+    }
+    postMouseMoved(at: tracked, dx: 0, dy: 0)
 
     let downType: CGEventType = button == .right ? .rightMouseDown : .leftMouseDown
     let upType: CGEventType = button == .right ? .rightMouseUp : .leftMouseUp
