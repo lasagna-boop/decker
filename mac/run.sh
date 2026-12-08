@@ -20,10 +20,80 @@ STAMP="$MAC_DIR/.decker-source.sha"
 SRC_HASH="$(shasum -a 256 "$SRC" | awk '{print $1}')"
 PREV_HASH="$(cat "$STAMP" 2>/dev/null || true)"
 NEED_BUILD=1
-# Skip rebuild/re-sign when source hash matches. Re-signing every launch
-# drops Accessibility TCC for ad-hoc apps and pops System Settings.
+# Skip rebuild when source hash matches.
 if [[ -f "$MACOS_DIR/DeckerMac" && -f "$PLIST" && "$SRC_HASH" == "$PREV_HASH" ]]; then
   NEED_BUILD=0
+fi
+
+# Sign with one pinned self-signed certificate instead of ad-hoc (-). Ad-hoc
+# requirements are a per-build CDHash, so every rebuild silently voids the
+# Accessibility grant. A certificate requirement survives rebuilds.
+# The cert is untrusted (CSSMERR_TP_NOT_TRUSTED), so it must be looked up
+# without `find-identity -v` and passed to codesign with --keychain.
+CERT_NAME="Decker Mac Development"
+KEYCHAIN="$HOME/Library/Keychains/login.keychain-db"
+SIGN_ID_FILE="$MAC_DIR/.decker-sign-id"
+
+decker_cert_hashes() {
+  security find-identity -p codesigning "$KEYCHAIN" 2>/dev/null \
+    | awk -v name="\"$CERT_NAME\"" 'index($0, name) { print $2 }' | sort -u
+}
+
+create_decker_cert() {
+  echo "Creating local code-signing certificate: $CERT_NAME" >&2
+  local tmp
+  tmp="$(mktemp -d)"
+  openssl req -x509 -newkey rsa:2048 \
+    -keyout "$tmp/key.pem" -out "$tmp/cert.pem" -days 3650 -nodes \
+    -subj "/CN=$CERT_NAME/O=Decker/C=IE" \
+    -addext "extendedKeyUsage=codeSigning" \
+    -addext "keyUsage=digitalSignature" >/dev/null 2>&1
+  # OpenSSL 3 p12 needs -legacy for macOS security(1) import.
+  openssl pkcs12 -export -legacy -out "$tmp/cert.p12" \
+    -inkey "$tmp/key.pem" -in "$tmp/cert.pem" \
+    -passout pass:decker >/dev/null 2>&1 || \
+  openssl pkcs12 -export -out "$tmp/cert.p12" \
+    -inkey "$tmp/key.pem" -in "$tmp/cert.pem" \
+    -passout pass:decker >/dev/null 2>&1 || true
+  security import "$tmp/cert.p12" -k "$KEYCHAIN" \
+    -P decker -A -T /usr/bin/codesign -T /usr/bin/security >/dev/null 2>&1 || true
+  rm -rf "$tmp"
+}
+
+resolve_sign_id() {
+  local pinned hashes
+  pinned="$(cat "$SIGN_ID_FILE" 2>/dev/null || true)"
+  hashes="$(decker_cert_hashes)"
+  if [[ -n "$pinned" ]] && grep -qx "$pinned" <<<"$hashes"; then
+    echo "$pinned"
+    return
+  fi
+  if [[ -z "$hashes" ]]; then
+    create_decker_cert
+    hashes="$(decker_cert_hashes)"
+  fi
+  pinned="$(head -n 1 <<<"$hashes")"
+  if [[ -n "$pinned" ]]; then
+    printf '%s\n' "$pinned" > "$SIGN_ID_FILE"
+  fi
+  echo "$pinned"
+}
+
+SIGN_ID="$(resolve_sign_id)"
+if [[ -z "$SIGN_ID" ]]; then
+  echo "WARNING: no '$CERT_NAME' certificate; signing ad-hoc (Accessibility resets on every rebuild)."
+  SIGN_ID="-"
+fi
+SIGN_ID_LOWER="$(tr '[:upper:]' '[:lower:]' <<<"$SIGN_ID")"
+
+NEED_SIGN="$NEED_BUILD"
+IDENTITY_CHANGED=0
+if [[ "$SIGN_ID" != "-" && -d "$APP_DIR" ]]; then
+  CURRENT_REQ="$(codesign -d -r- "$APP_DIR" 2>&1 || true)"
+  if [[ "$CURRENT_REQ" != *"H\"$SIGN_ID_LOWER\""* ]]; then
+    NEED_SIGN=1
+    IDENTITY_CHANGED=1
+  fi
 fi
 
 if [[ "$NEED_BUILD" == "1" ]]; then
@@ -77,47 +147,27 @@ if [[ "$NEED_BUILD" == "1" ]]; then
 </dict>
 </plist>
 EOF
-
-  # Prefer a stable self-signed identity over ad-hoc (-). Ad-hoc CDHash changes
-  # every build and breaks Accessibility even when Settings still shows Decker On.
-  CERT_NAME="Decker Mac Development"
-  ensure_decker_cert() {
-    if security find-identity -v -p codesigning 2>/dev/null | grep -F "$CERT_NAME" >/dev/null; then
-      return 0
-    fi
-    echo "Creating local code-signing certificate: $CERT_NAME"
-    local tmp
-    tmp="$(mktemp -d)"
-    openssl req -x509 -newkey rsa:2048 \
-      -keyout "$tmp/key.pem" -out "$tmp/cert.pem" -days 3650 -nodes \
-      -subj "/CN=$CERT_NAME/O=Decker/C=IE" \
-      -addext "extendedKeyUsage=codeSigning" \
-      -addext "keyUsage=digitalSignature" >/dev/null 2>&1
-    # OpenSSL 3 p12 needs -legacy for macOS security(1) import.
-    openssl pkcs12 -export -legacy -out "$tmp/cert.p12" \
-      -inkey "$tmp/key.pem" -in "$tmp/cert.pem" \
-      -passout pass:decker >/dev/null 2>&1 || \
-    openssl pkcs12 -export -out "$tmp/cert.p12" \
-      -inkey "$tmp/key.pem" -in "$tmp/cert.pem" \
-      -passout pass:decker >/dev/null 2>&1 || true
-    security import "$tmp/cert.p12" -k ~/Library/Keychains/login.keychain-db \
-      -P decker -A -T /usr/bin/codesign -T /usr/bin/security >/dev/null 2>&1 || \
-    security import "$tmp/cert.p12" -k login.keychain-db \
-      -P decker -A -T /usr/bin/codesign -T /usr/bin/security >/dev/null 2>&1 || true
-    security set-key-partition-list -S apple-tool:,apple:,codesign: -s \
-      -k "" ~/Library/Keychains/login.keychain-db >/dev/null 2>&1 || true
-    rm -rf "$tmp"
-  }
-  ensure_decker_cert
-  SIGN_ID="-"
-  if security find-identity -v -p codesigning 2>/dev/null | grep -F "$CERT_NAME" >/dev/null; then
-    SIGN_ID="$CERT_NAME"
-  fi
-  echo "Signing ${BUNDLE_ID} with ${SIGN_ID}…"
-  codesign --force --deep --sign "$SIGN_ID" --identifier "$BUNDLE_ID" "$APP_DIR"
   printf '%s\n' "$SRC_HASH" > "$STAMP"
 else
-  echo "Build/sign skipped - DeckerMac.swift unchanged (keeps Accessibility trust)"
+  echo "Build skipped - DeckerMac.swift unchanged"
+fi
+
+if [[ "$NEED_SIGN" == "1" ]]; then
+  echo "Signing ${BUNDLE_ID} with ${SIGN_ID}…"
+  if [[ "$SIGN_ID" == "-" ]]; then
+    codesign --force --deep --sign - --identifier "$BUNDLE_ID" "$APP_DIR"
+  else
+    codesign --force --deep --sign "$SIGN_ID" --keychain "$KEYCHAIN" \
+      --identifier "$BUNDLE_ID" "$APP_DIR"
+  fi
+  if [[ "$IDENTITY_CHANGED" == "1" ]]; then
+    # The old grant is bound to the previous signature and would show "On"
+    # in Settings while silently failing. Clear it so Grant asks again once.
+    tccutil reset Accessibility "$BUNDLE_ID" >/dev/null 2>&1 || true
+    echo "Signing identity changed: click Grant Accessibility once in the Decker window."
+  fi
+else
+  echo "Signature unchanged (keeps Accessibility trust)"
 fi
 xattr -dr com.apple.quarantine "$APP_DIR" 2>/dev/null || true
 

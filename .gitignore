@@ -10,6 +10,7 @@ mac/DeckerMac
 mac/DeckerMac.app/
 mac/.decker-source.sha
 mac/.decker-binary.sha
+mac/.decker-sign-id
 
 mac/assets/AppIcon.iconset/
 diagram/
