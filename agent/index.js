@@ -97,12 +97,87 @@ function bridgeModsFromApple(usingMods = '') {
   return mods;
 }
 
+async function assertBridgeAccessibility() {
+  try {
+    const line = await runPointerBridge('ax');
+    if (String(line).includes('trusted')) return;
+    throw new Error(String(line));
+  } catch (error) {
+    const msg = String(error.message || error);
+    if (/accessibility-off/i.test(msg) || /Accessibility OFF/i.test(msg)) {
+      throw new Error(
+        'Accessibility OFF for Decker. Open Decker window → Grant Accessibility → enable Decker, then press Restart.'
+      );
+    }
+    // Bridge down: don't block fallback pointer binary.
+  }
+}
+
 /** HID key via DeckerMac bridge (preferred) — avoids osascript TCC 1002. */
 async function pressKeyCode(keyCode, mods = []) {
   const code = Number(keyCode);
   if (!Number.isFinite(code)) throw new Error(`bad keycode: ${keyCode}`);
+  await assertBridgeAccessibility();
   const args = ['key', String(Math.round(code)), ...mods.map(String)];
   await runPointer(args);
+}
+
+/** System media key via DeckerMac (play/rewind/fast) — works across apps. */
+async function pressMedia(kind) {
+  await runPointer(['media', String(kind)]);
+}
+
+/**
+ * Bring a browser/player to the front before Space/arrows.
+ * `tell app to activate` does not need keystroke TCC (unlike System Events key code).
+ * Without this, keys land on Decker/Cursor and the video never sees them.
+ */
+async function activateVideoTarget() {
+  const apps = [
+    'Arc',
+    'Dia',
+    'Google Chrome',
+    'Chromium',
+    'Safari',
+    'Firefox',
+    'IINA',
+    'VLC',
+    'QuickTime Player',
+    'Netflix',
+    'tv',
+  ];
+  for (const app of apps) {
+    const safe = escapeAppleScriptString(app);
+    try {
+      const out = await runAppleScript([
+        `if application "${safe}" is running then`,
+        `tell application "${safe}" to activate`,
+        'delay 0.05',
+        `return "${safe}"`,
+        'end if',
+      ]);
+      if (String(out || '').trim()) {
+        logEvent('…', C.yellow, `video focus → ${safe}`);
+        return safe;
+      }
+    } catch {
+      // try next candidate
+    }
+  }
+  return null;
+}
+
+async function videoKey(keyCode, { media } = {}) {
+  await assertBridgeAccessibility();
+  await activateVideoTarget();
+  if (media) {
+    try {
+      await pressMedia(media);
+    } catch (error) {
+      logEvent('…', C.yellow, `media ${media} failed: ${error.message}`);
+    }
+  }
+  await pressFrontmostKey(keyCode);
 }
 
 async function pressShortcut(appName, keyCode, mods = []) {
@@ -161,26 +236,12 @@ async function pressFrontmostKey(keyCode, usingMods = '') {
 
 async function logAccessibilityStatus() {
   try {
-    await pressKeyCode(63); // fn — harmless probe via DeckerMac bridge
-    logEvent('✓', C.green, 'Accessibility: keystrokes via DeckerMac bridge');
+    await assertBridgeAccessibility();
+    logEvent('✓', C.green, 'Accessibility: DeckerMac trusted (keys can reach apps)');
     return;
-  } catch {
-    // fall through to osascript probe for clearer messaging
-  }
-  try {
-    await runAppleScript([
-      'tell application "System Events"',
-      'key code 63',
-      'end tell',
-    ]);
-    logEvent('✓', C.green, 'Accessibility: keystrokes enabled (osascript)');
   } catch (error) {
-    const msg = String(error.message || error);
-    if (!msg.includes('not allowed to send keystrokes') && !msg.includes('1002')) return;
-    console.log(`\n  ${C.yellow}⚠${C.reset}  Accessibility required for VideoPlay and keyboard actions`);
-    console.log(`      System Settings → Privacy & Security → Accessibility`);
-    console.log(`      Enable: Decker (mac/DeckerMac.app) — then Restart in the Decker window`);
-    console.log(`      (volume works without this; play/seek/type need HID from DeckerMac)\n`);
+    console.log(`\n  ${C.red}⚠${C.reset}  ${error.message}`);
+    console.log(`      Volume still works. Play / seek / type will NOT until Decker is enabled.\n`);
   }
 }
 
@@ -637,15 +698,16 @@ actions['window-to-main'] = async ({ appName } = {}) => {
 };
 
 actions['video-play-pause'] = async () => {
-  await pressFrontmostKey(49);
+  // Media key reaches Now Playing; Space hits in-page players once browser is frontmost.
+  await videoKey(49, { media: 'play' });
 };
 
 actions['video-seek-back'] = async () => {
-  await pressFrontmostKey(123);
+  await videoKey(123, { media: 'rewind' });
 };
 
 actions['video-seek-forward'] = async () => {
-  await pressFrontmostKey(124);
+  await videoKey(124, { media: 'fast' });
 };
 
 actions['pointer-click-left'] = async () => {

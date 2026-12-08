@@ -206,6 +206,19 @@ case "key":
 case "type":
   guard args.count >= 3 else { exit(1) }
   postType(args.dropFirst(2).joined(separator: " "))
+case "media":
+  // Fallback binary has no AppKit NSEvent path — emulate with keycodes.
+  guard args.count >= 3 else { exit(1) }
+  switch args[2].lowercased() {
+  case "play", "playpause", "pause":
+    postKey(code: 49, flags: [])
+  case "rewind", "back":
+    postKey(code: 123, flags: [])
+  case "fast", "forward", "ff":
+    postKey(code: 124, flags: [])
+  default:
+    exit(1)
+  }
 default:
   exit(1)
 }

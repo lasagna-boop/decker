@@ -157,6 +157,10 @@ final class PointerBridge {
       switch cmd {
       case "ping":
         return "OK"
+      case "ax":
+        // Agent probes this before video keys so the phone gets a real error
+        // instead of a green ack while macOS silently drops HID.
+        return AXIsProcessTrusted() ? "OK trusted" : "ERR accessibility-off"
       case "move":
         guard parts.count >= 3, let dx = Int(parts[1]), let dy = Int(parts[2]) else {
           return "ERR usage: move dx dy"
@@ -201,6 +205,30 @@ final class PointerBridge {
         postKey(code: code, flags: flags)
         let mods = modNames.isEmpty ? "" : modNames.joined() + " "
         emit("KEY  \(mods)\(Self.keyLabel(code))")
+        return "OK"
+      case "media":
+        // media play | media rewind | media fast
+        guard parts.count >= 2 else { return "ERR usage: media play|rewind|fast" }
+        let kind = parts[1].lowercased()
+        // NX_KEYTYPE_PLAY=16, REWIND=20, FAST=19
+        let nx: Int32
+        let label: String
+        switch kind {
+        case "play", "playpause", "pause":
+          nx = 16; label = "⏯ Play/Pause"
+        case "rewind", "back":
+          nx = 20; label = "⏪ Rewind"
+        case "fast", "forward", "ff":
+          nx = 19; label = "⏩ Fast"
+        case "next":
+          nx = 17; label = "⏭ Next"
+        case "prev", "previous":
+          nx = 18; label = "⏮ Prev"
+        default:
+          return "ERR usage: media play|rewind|fast|next|prev"
+        }
+        postMediaKey(nxType: nx)
+        emit("MEDIA  \(label)")
         return "OK"
       case "type":
         // Everything after "type " is literal text (may contain spaces).
@@ -355,16 +383,57 @@ final class PointerBridge {
   }
 
   private func postKey(code: UInt16, flags: CGEventFlags) {
+    if !AXIsProcessTrusted() {
+      emit("WARN  Accessibility OFF — key \(Self.keyLabel(code)) posted but apps may ignore it")
+    }
     let keyCode = CGKeyCode(code)
-    if let down = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true) {
-      down.flags = flags
-      down.post(tap: .cghidEventTap)
+    // Post down/up via both HID and session taps; nil source is more compatible
+    // with browsers than a custom CGEventSource alone.
+    for keyDown in [true, false] {
+      for src: CGEventSource? in [nil, source] {
+        guard let ev = CGEvent(
+          keyboardEventSource: src,
+          virtualKey: keyCode,
+          keyDown: keyDown
+        ) else { continue }
+        ev.flags = flags
+        ev.post(tap: .cghidEventTap)
+        ev.post(tap: .cgSessionEventTap)
+        break
+      }
+      if keyDown { usleep(12_000) }
     }
-    usleep(8_000)
-    if let up = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false) {
-      up.flags = flags
-      up.post(tap: .cghidEventTap)
+  }
+
+  /// NX media keys (play/rewind/fast) — reach MediaRemote / browser media sessions
+  /// even when Decker itself is frontmost.
+  private func postMediaKey(nxType: Int32) {
+    if !AXIsProcessTrusted() {
+      emit("WARN  Accessibility OFF — media key may be ignored")
     }
+    func pulse(_ down: Bool) {
+      let unit: Int = down ? 0x0A : 0x0B
+      let data1 = Int((Int(nxType) << 16) | (unit << 8))
+      guard
+        let ns = NSEvent.otherEvent(
+          with: .systemDefined,
+          location: .zero,
+          modifierFlags: NSEvent.ModifierFlags(rawValue: UInt(unit << 8)),
+          timestamp: ProcessInfo.processInfo.systemUptime,
+          windowNumber: 0,
+          context: nil,
+          subtype: 8,
+          data1: data1,
+          data2: -1
+        ),
+        let cg = ns.cgEvent
+      else { return }
+      cg.post(tap: .cghidEventTap)
+      cg.post(tap: .cgSessionEventTap)
+    }
+    pulse(true)
+    usleep(12_000)
+    pulse(false)
   }
 
   private func postType(_ text: String) {
@@ -819,10 +888,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, BridgeEventLogging {
       axLine.stringValue = "Accessibility · granted"
       axLine.textColor = Palette.green
       axButton.isHidden = true
+      axButton.title = "Grant Accessibility"
     } else {
-      axLine.stringValue = "Accessibility · needed for keys/clicks"
+      axLine.stringValue = "Accessibility · OFF — play/seek ignored"
       axLine.textColor = Palette.red
       axButton.isHidden = false
+      axButton.title = "Grant Accessibility"
+      hintLabel.stringValue =
+        "Play/seek keys are blocked until Accessibility is on. Tap Grant Accessibility, enable Decker, return here."
     }
   }
 
