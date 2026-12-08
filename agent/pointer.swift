@@ -195,6 +195,11 @@ switch args[1] {
 case "move":
   guard args.count >= 4 else { exit(1) }
   moveMouse(dx: Int(args[2]) ?? 0, dy: Int(args[3]) ?? 0)
+case "pos":
+  ensureTracked()
+  tracked = clampToDisplays(readSystemLocation())
+  hasTracked = true
+  print("\(Int(tracked.x)),\(Int(tracked.y))")
 case "click":
   click(button: args.count >= 3 && args[2] == "right" ? .right : .left)
 case "scroll":

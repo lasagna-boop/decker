@@ -161,6 +161,12 @@ final class PointerBridge {
         // Ad-hoc builds often report false here even when TCC already allows
         // com.decker.mac — treat as advisory, not a hard gate.
         return AXIsProcessTrusted() ? "OK trusted" : "OK untrusted-api"
+      case "pos":
+        ensureTracked()
+        // Resync from system so AppleScript click-at matches the visible cursor.
+        tracked = clampToDisplays(readSystemLocation())
+        hasTracked = true
+        return "OK \(Int(tracked.x)),\(Int(tracked.y))"
       case "move":
         guard parts.count >= 3, let dx = Int(parts[1]), let dy = Int(parts[2]) else {
           return "ERR usage: move dx dy"
@@ -340,31 +346,43 @@ final class PointerBridge {
 
   private func postClick(right: Bool) {
     ensureTracked()
-    tracked = clampToDisplays(tracked)
+    // Prefer live system cursor — tracked can drift when warps are ignored.
+    tracked = clampToDisplays(readSystemLocation())
+    hasTracked = true
     CGWarpMouseCursorPosition(tracked)
     postMouseMoved(at: tracked, dx: 0, dy: 0)
 
     let button: CGMouseButton = right ? .right : .left
     let downType: CGEventType = right ? .rightMouseDown : .leftMouseDown
     let upType: CGEventType = right ? .rightMouseUp : .leftMouseUp
-    if let down = CGEvent(
-      mouseEventSource: source,
-      mouseType: downType,
-      mouseCursorPosition: tracked,
-      mouseButton: button
-    ) {
-      down.setIntegerValueField(.mouseEventClickState, value: 1)
-      down.post(tap: .cghidEventTap)
+    // nil source + both taps — same hardening as keys; still often ignored
+    // without true AX, so the agent also does System Events click-at.
+    for src: CGEventSource? in [nil, source] {
+      if let down = CGEvent(
+        mouseEventSource: src,
+        mouseType: downType,
+        mouseCursorPosition: tracked,
+        mouseButton: button
+      ) {
+        down.setIntegerValueField(.mouseEventClickState, value: 1)
+        down.post(tap: .cghidEventTap)
+        down.post(tap: .cgSessionEventTap)
+        break
+      }
     }
-    usleep(12_000)
-    if let up = CGEvent(
-      mouseEventSource: source,
-      mouseType: upType,
-      mouseCursorPosition: tracked,
-      mouseButton: button
-    ) {
-      up.setIntegerValueField(.mouseEventClickState, value: 1)
-      up.post(tap: .cghidEventTap)
+    usleep(16_000)
+    for src: CGEventSource? in [nil, source] {
+      if let up = CGEvent(
+        mouseEventSource: src,
+        mouseType: upType,
+        mouseCursorPosition: tracked,
+        mouseButton: button
+      ) {
+        up.setIntegerValueField(.mouseEventClickState, value: 1)
+        up.post(tap: .cghidEventTap)
+        up.post(tap: .cgSessionEventTap)
+        break
+      }
     }
   }
 
