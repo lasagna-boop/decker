@@ -4,6 +4,7 @@ node_modules/
 .DS_Store
 .claude/
 *.log
+logs/
 agent/decker-pointer
 mac/DeckerMac
 mac/DeckerMac.app/

@@ -86,57 +86,101 @@ function escapeAppleScriptString(value) {
   return String(value).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
 }
 
-async function pressShortcut(appName, scriptLine) {
-  const safeName = escapeAppleScriptString(appName);
-  await runAppleScript([
-    `tell application "${safeName}" to activate`,
-    'delay 0.12',
-    'tell application "System Events"',
-    scriptLine,
-    'end tell',
-  ]);
+/** Map AppleScript-ish modifier phrases → bridge tokens. */
+function bridgeModsFromApple(usingMods = '') {
+  const raw = String(usingMods || '').toLowerCase();
+  const mods = [];
+  if (raw.includes('command')) mods.push('cmd');
+  if (raw.includes('option') || raw.includes('alternate')) mods.push('opt');
+  if (raw.includes('shift')) mods.push('shift');
+  if (raw.includes('control')) mods.push('ctrl');
+  return mods;
 }
 
-async function pressChromeShortcut(scriptLine) {
+/** HID key via DeckerMac bridge (preferred) — avoids osascript TCC 1002. */
+async function pressKeyCode(keyCode, mods = []) {
+  const code = Number(keyCode);
+  if (!Number.isFinite(code)) throw new Error(`bad keycode: ${keyCode}`);
+  const args = ['key', String(Math.round(code)), ...mods.map(String)];
+  await runPointer(args);
+}
+
+async function pressShortcut(appName, keyCode, mods = []) {
+  const safeName = escapeAppleScriptString(appName);
+  await runAppleScript([`tell application "${safeName}" to activate`, 'delay 0.08']);
+  await pressKeyCode(keyCode, mods);
+}
+
+async function pressChromeShortcut(keyCode, mods = []) {
   await runAppleScript([
     'tell application "Google Chrome" to activate',
-    'delay 0.15',
-    'tell application "System Events"',
-    'tell process "Google Chrome"',
-    scriptLine,
-    'end tell',
-    'end tell',
+    'delay 0.1',
   ]);
+  await pressKeyCode(keyCode, mods);
 }
 
 /** Send a key to whatever app is currently in front (browser, player, etc.). */
 async function pressFrontmostKey(keyCode, usingMods = '') {
-  const keyLine = usingMods
-    ? `key code ${keyCode} using {${usingMods}}`
-    : `key code ${keyCode}`;
-  await runAppleScript([
-    'tell application "System Events"',
-    'tell (first application process whose frontmost is true)',
-    keyLine,
-    'end tell',
-    'end tell',
-  ]);
+  // Prefer DeckerMac CGEvent path. AppleScript System Events fails with
+  // "osascript is not allowed to send keystrokes (1002)" unless node/osascript
+  // itself is trusted — volume still works because it never sends keys.
+  const mods = Array.isArray(usingMods)
+    ? usingMods
+    : bridgeModsFromApple(usingMods);
+  try {
+    await pressKeyCode(keyCode, mods);
+    return;
+  } catch (bridgeErr) {
+    const keyLine = mods.length
+      ? `key code ${keyCode} using {${mods
+          .map((m) =>
+            ({ cmd: 'command down', opt: 'option down', shift: 'shift down', ctrl: 'control down' }[m] || '')
+          )
+          .filter(Boolean)
+          .join(', ')}}`
+      : `key code ${keyCode}`;
+    try {
+      await runAppleScript([
+        'tell application "System Events"',
+        'tell (first application process whose frontmost is true)',
+        keyLine,
+        'end tell',
+        'end tell',
+      ]);
+    } catch (error) {
+      const msg = String(error.message || error);
+      if (msg.includes('1002') || msg.includes('not allowed to send keystrokes')) {
+        throw new Error(
+          `Keystrokes blocked (TCC 1002). Enable Accessibility for Decker (and reopen ./mac/run.sh). Bridge: ${bridgeErr.message}`
+        );
+      }
+      throw error;
+    }
+  }
 }
 
 async function logAccessibilityStatus() {
+  try {
+    await pressKeyCode(63); // fn — harmless probe via DeckerMac bridge
+    logEvent('✓', C.green, 'Accessibility: keystrokes via DeckerMac bridge');
+    return;
+  } catch {
+    // fall through to osascript probe for clearer messaging
+  }
   try {
     await runAppleScript([
       'tell application "System Events"',
       'key code 63',
       'end tell',
     ]);
-    logEvent('✓', C.green, 'Accessibility: keystrokes enabled');
+    logEvent('✓', C.green, 'Accessibility: keystrokes enabled (osascript)');
   } catch (error) {
     const msg = String(error.message || error);
-    if (!msg.includes('not allowed to send keystrokes')) return;
+    if (!msg.includes('not allowed to send keystrokes') && !msg.includes('1002')) return;
     console.log(`\n  ${C.yellow}⚠${C.reset}  Accessibility required for VideoPlay and keyboard actions`);
     console.log(`      System Settings → Privacy & Security → Accessibility`);
-    console.log(`      Enable: ${process.execPath}\n`);
+    console.log(`      Enable: Decker (mac/DeckerMac.app) — then Restart in the Decker window`);
+    console.log(`      (volume works without this; play/seek/type need HID from DeckerMac)\n`);
   }
 }
 
@@ -492,12 +536,22 @@ async function typeTextViaKeystrokes(text) {
   const value = String(text ?? '');
   if (!value) return;
 
-  // Split on newlines: AppleScript keystroke won't emit Return for \n.
+  // DeckerMac bridge injects unicode HID events (works when only Decker is trusted).
+  try {
+    const STEP = 48;
+    for (let start = 0; start < value.length; start += STEP) {
+      await runPointer(['type', value.slice(start, start + STEP)]);
+    }
+    return;
+  } catch (bridgeErr) {
+    logEvent('…', C.yellow, `type via bridge failed, osascript fallback: ${bridgeErr.message}`);
+  }
+
+  // Fallback: AppleScript (needs osascript Accessibility).
   const parts = value.split(/\r\n|\n|\r/);
   for (let i = 0; i < parts.length; i++) {
     const chunk = parts[i];
     if (chunk) {
-      // Keep chunks small so System Events stays responsive while streaming from phone.
       const STEP = 24;
       for (let start = 0; start < chunk.length; start += STEP) {
         const piece = chunk.slice(start, start + STEP);
@@ -607,7 +661,7 @@ actions['pointer-scroll'] = async ({ dy }) => {
 };
 
 actions['chrome-tab-left'] = async () => {
-  await pressChromeShortcut('key code 123 using {command down, option down}');
+  await pressChromeShortcut(123, ['cmd', 'opt']);
 };
 
 actions['chrome-reload'] = async () => {
@@ -662,7 +716,7 @@ actions['chrome-reload'] = async () => {
 };
 
 actions['chrome-tab-right'] = async () => {
-  await pressChromeShortcut('key code 124 using {command down, option down}');
+  await pressChromeShortcut(124, ['cmd', 'opt']);
 };
 
 actions['word-save'] = async () => {
@@ -690,14 +744,9 @@ actions['word-print'] = async () => {
     script.push('activate', 'delay 0.05');
   }
 
-  script.push(
-    'end tell',
-    'tell application "System Events"',
-    'key code 35 using {command down}',
-    'end tell'
-  );
-
+  script.push('end tell');
   await runAppleScript(script);
+  await pressKeyCode(35, ['cmd']); // P — print
 };
 
 actions['word-copy-file'] = async () => {
@@ -720,10 +769,8 @@ actions['word-copy-file'] = async () => {
     'set selection to {targetFile}',
     'end tell',
     'delay 0.12',
-    'tell application "System Events"',
-    'key code 8 using {command down}',
-    'end tell',
   ]);
+  await pressKeyCode(8, ['cmd']); // C — copy
 };
 
 // --- Resolve local LAN IP ---

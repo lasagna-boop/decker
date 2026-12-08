@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "hooks": {
+    "sessionStart": [
+      {
+        "command": ".cursor/hooks/decker-session-context.sh",
+        "timeout": 10
+      }
+    ],
+    "afterShellExecution": [
+      {
+        "command": ".cursor/hooks/decker-action-analytics.sh",
+        "timeout": 8
+      }
+    ],
+    "stop": [
+      {
+        "command": ".cursor/hooks/decker-stop-verify.sh",
+        "timeout": 8
+      }
+    ]
+  }
+}

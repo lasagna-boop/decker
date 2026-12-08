@@ -10,12 +10,17 @@ private let pointerBridgePort: NWEndpoint.Port = 4243
 private let agentHealthURL = URL(string: "http://127.0.0.1:\(agentPort)/health")!
 private let expoProbeURL = URL(string: "http://127.0.0.1:\(expoPort)")!
 
-/// Agent talks here so mouse events are posted by DeckerMac itself (Accessibility).
-/// Line protocol: `ping` | `move dx dy` | `click left|right` | `scroll n`
+/// Agent talks here so HID events are posted by DeckerMac itself (Accessibility).
+/// Line protocol:
+///   `ping`
+///   `move dx dy` | `click left|right` | `scroll n`
+///   `key <keycode> [cmd|opt|shift|ctrl]*`  — key down/up (space=49, arrows=123/124, …)
+///   `type <text>` — unicode keystrokes into the frontmost app
 ///
 /// Keep a long-lived TCP connection: opening a socket per move was causing edge lag.
-/// Move posting follows Barrier: warp + HID mouseMoved, with suppression interval 0 so
-/// menu bar / Dock still see edge motion.
+/// Pointer path follows Barrier: warp + HID mouseMoved, suppression interval 0.
+/// Keys must NOT go through osascript/System Events — that hits TCC error 1002 when
+/// only DeckerMac (not node/osascript) is trusted for Accessibility.
 final class PointerBridge {
   private var listener: NWListener?
   private let queue = DispatchQueue(label: "com.decker.mac.pointer")
@@ -111,6 +116,34 @@ final class PointerBridge {
           return "ERR usage: scroll n"
         }
         postScroll(lines: lines)
+        return "OK"
+      case "key":
+        guard parts.count >= 2, let code = UInt16(parts[1]) else {
+          return "ERR usage: key <keycode> [cmd|opt|shift|ctrl]*"
+        }
+        var flags: CGEventFlags = []
+        for token in parts.dropFirst(2) {
+          switch token.lowercased() {
+          case "cmd", "command": flags.insert(.maskCommand)
+          case "opt", "option", "alt": flags.insert(.maskAlternate)
+          case "shift": flags.insert(.maskShift)
+          case "ctrl", "control": flags.insert(.maskControl)
+          case "fn": flags.insert(.maskSecondaryFn)
+          default:
+            return "ERR unknown modifier \(token)"
+          }
+        }
+        postKey(code: code, flags: flags)
+        return "OK"
+      case "type":
+        // Everything after "type " is literal text (may contain spaces).
+        let prefix = "type"
+        guard line.count > prefix.count + 1 else { return "ERR usage: type <text>" }
+        let start = line.index(line.startIndex, offsetBy: prefix.count)
+        var text = String(line[start...])
+        if text.first?.isWhitespace == true { text = String(text.drop(while: { $0.isWhitespace })) }
+        guard !text.isEmpty else { return "ERR usage: type <text>" }
+        postType(text)
         return "OK"
       default:
         return "ERR unknown \(cmd)"
@@ -233,6 +266,46 @@ final class PointerBridge {
       wheel3: 0
     ) {
       event.post(tap: .cghidEventTap)
+    }
+  }
+
+  private func postKey(code: UInt16, flags: CGEventFlags) {
+    let keyCode = CGKeyCode(code)
+    if let down = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true) {
+      down.flags = flags
+      down.post(tap: .cghidEventTap)
+    }
+    usleep(8_000)
+    if let up = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false) {
+      up.flags = flags
+      up.post(tap: .cghidEventTap)
+    }
+  }
+
+  private func postType(_ text: String) {
+    // Prefer unicode injection so layout/IME does not mangle Latin/Cyrillic.
+    for scalar in text.unicodeScalars {
+      if scalar == "\n" || scalar == "\r" {
+        postKey(code: 36, flags: []) // Return
+        continue
+      }
+      if scalar == "\t" {
+        postKey(code: 48, flags: []) // Tab
+        continue
+      }
+      var chars = [UniChar](String(scalar).utf16)
+      guard let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true) else { continue }
+      chars.withUnsafeMutableBufferPointer { buf in
+        down.keyboardSetUnicodeString(stringLength: buf.count, unicodeString: buf.baseAddress)
+      }
+      down.post(tap: .cghidEventTap)
+      if let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false) {
+        chars.withUnsafeMutableBufferPointer { buf in
+          up.keyboardSetUnicodeString(stringLength: buf.count, unicodeString: buf.baseAddress)
+        }
+        up.post(tap: .cghidEventTap)
+      }
+      usleep(4_000)
     }
   }
 }

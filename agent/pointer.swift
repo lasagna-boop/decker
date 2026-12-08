@@ -134,6 +134,60 @@ func scroll(lines: Int) {
   event.post(tap: .cghidEventTap)
 }
 
+func postKey(code: UInt16, flags: CGEventFlags) {
+  let keyCode = CGKeyCode(code)
+  if let down = CGEvent(keyboardEventSource: sharedSource, virtualKey: keyCode, keyDown: true) {
+    down.flags = flags
+    down.post(tap: .cghidEventTap)
+  }
+  usleep(8_000)
+  if let up = CGEvent(keyboardEventSource: sharedSource, virtualKey: keyCode, keyDown: false) {
+    up.flags = flags
+    up.post(tap: .cghidEventTap)
+  }
+}
+
+func postType(_ text: String) {
+  for scalar in text.unicodeScalars {
+    if scalar == "\n" || scalar == "\r" {
+      postKey(code: 36, flags: [])
+      continue
+    }
+    if scalar == "\t" {
+      postKey(code: 48, flags: [])
+      continue
+    }
+    var chars = [UniChar](String(scalar).utf16)
+    guard let down = CGEvent(keyboardEventSource: sharedSource, virtualKey: 0, keyDown: true) else { continue }
+    chars.withUnsafeMutableBufferPointer { buf in
+      down.keyboardSetUnicodeString(stringLength: buf.count, unicodeString: buf.baseAddress)
+    }
+    down.post(tap: .cghidEventTap)
+    if let up = CGEvent(keyboardEventSource: sharedSource, virtualKey: 0, keyDown: false) {
+      chars.withUnsafeMutableBufferPointer { buf in
+        up.keyboardSetUnicodeString(stringLength: buf.count, unicodeString: buf.baseAddress)
+      }
+      up.post(tap: .cghidEventTap)
+    }
+    usleep(4_000)
+  }
+}
+
+func flagsFromArgs(_ tokens: ArraySlice<String>) -> CGEventFlags {
+  var flags: CGEventFlags = []
+  for token in tokens {
+    switch token.lowercased() {
+    case "cmd", "command": flags.insert(.maskCommand)
+    case "opt", "option", "alt": flags.insert(.maskAlternate)
+    case "shift": flags.insert(.maskShift)
+    case "ctrl", "control": flags.insert(.maskControl)
+    case "fn": flags.insert(.maskSecondaryFn)
+    default: break
+    }
+  }
+  return flags
+}
+
 let args = CommandLine.arguments
 guard args.count >= 2 else { exit(1) }
 
@@ -146,6 +200,12 @@ case "click":
 case "scroll":
   guard args.count >= 3 else { exit(1) }
   scroll(lines: Int(args[2]) ?? 0)
+case "key":
+  guard args.count >= 3, let code = UInt16(args[2]) else { exit(1) }
+  postKey(code: code, flags: flagsFromArgs(args.dropFirst(3)))
+case "type":
+  guard args.count >= 3 else { exit(1) }
+  postType(args.dropFirst(2).joined(separator: " "))
 default:
   exit(1)
 }
