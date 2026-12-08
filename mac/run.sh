@@ -78,8 +78,43 @@ if [[ "$NEED_BUILD" == "1" ]]; then
 </plist>
 EOF
 
-  echo "Signing ${BUNDLE_ID}…"
-  codesign --force --deep --sign - --identifier "$BUNDLE_ID" "$APP_DIR"
+  # Prefer a stable self-signed identity over ad-hoc (-). Ad-hoc CDHash changes
+  # every build and breaks Accessibility even when Settings still shows Decker On.
+  CERT_NAME="Decker Mac Development"
+  ensure_decker_cert() {
+    if security find-identity -v -p codesigning 2>/dev/null | grep -F "$CERT_NAME" >/dev/null; then
+      return 0
+    fi
+    echo "Creating local code-signing certificate: $CERT_NAME"
+    local tmp
+    tmp="$(mktemp -d)"
+    openssl req -x509 -newkey rsa:2048 \
+      -keyout "$tmp/key.pem" -out "$tmp/cert.pem" -days 3650 -nodes \
+      -subj "/CN=$CERT_NAME/O=Decker/C=IE" \
+      -addext "extendedKeyUsage=codeSigning" \
+      -addext "keyUsage=digitalSignature" >/dev/null 2>&1
+    # OpenSSL 3 p12 needs -legacy for macOS security(1) import.
+    openssl pkcs12 -export -legacy -out "$tmp/cert.p12" \
+      -inkey "$tmp/key.pem" -in "$tmp/cert.pem" \
+      -passout pass:decker >/dev/null 2>&1 || \
+    openssl pkcs12 -export -out "$tmp/cert.p12" \
+      -inkey "$tmp/key.pem" -in "$tmp/cert.pem" \
+      -passout pass:decker >/dev/null 2>&1 || true
+    security import "$tmp/cert.p12" -k ~/Library/Keychains/login.keychain-db \
+      -P decker -A -T /usr/bin/codesign -T /usr/bin/security >/dev/null 2>&1 || \
+    security import "$tmp/cert.p12" -k login.keychain-db \
+      -P decker -A -T /usr/bin/codesign -T /usr/bin/security >/dev/null 2>&1 || true
+    security set-key-partition-list -S apple-tool:,apple:,codesign: -s \
+      -k "" ~/Library/Keychains/login.keychain-db >/dev/null 2>&1 || true
+    rm -rf "$tmp"
+  }
+  ensure_decker_cert
+  SIGN_ID="-"
+  if security find-identity -v -p codesigning 2>/dev/null | grep -F "$CERT_NAME" >/dev/null; then
+    SIGN_ID="$CERT_NAME"
+  fi
+  echo "Signing ${BUNDLE_ID} with ${SIGN_ID}…"
+  codesign --force --deep --sign "$SIGN_ID" --identifier "$BUNDLE_ID" "$APP_DIR"
   printf '%s\n' "$SRC_HASH" > "$STAMP"
 else
   echo "Build/sign skipped - DeckerMac.swift unchanged (keeps Accessibility trust)"

@@ -97,40 +97,23 @@ function bridgeModsFromApple(usingMods = '') {
   return mods;
 }
 
-async function assertBridgeAccessibility() {
-  try {
-    const line = await runPointerBridge('ax');
-    if (String(line).includes('trusted')) return;
-    throw new Error(String(line));
-  } catch (error) {
-    const msg = String(error.message || error);
-    if (/accessibility-off/i.test(msg) || /Accessibility OFF/i.test(msg)) {
-      throw new Error(
-        'Accessibility OFF for Decker. Open Decker window → Grant Accessibility → enable Decker, then press Restart.'
-      );
-    }
-    // Bridge down: don't block fallback pointer binary.
-  }
-}
-
-/** HID key via DeckerMac bridge (preferred) — avoids osascript TCC 1002. */
+/** HID key via DeckerMac bridge (CGEvent). Do NOT gate on AXIsProcessTrusted —
+ * ad-hoc signed DeckerMac often reports false even when TCC already allows it. */
 async function pressKeyCode(keyCode, mods = []) {
   const code = Number(keyCode);
   if (!Number.isFinite(code)) throw new Error(`bad keycode: ${keyCode}`);
-  await assertBridgeAccessibility();
   const args = ['key', String(Math.round(code)), ...mods.map(String)];
   await runPointer(args);
 }
 
-/** System media key via DeckerMac (play/rewind/fast) — works across apps. */
+/** System media key via DeckerMac (play/rewind/fast). */
 async function pressMedia(kind) {
   await runPointer(['media', String(kind)]);
 }
 
 /**
  * Bring a browser/player to the front before Space/arrows.
- * `tell app to activate` does not need keystroke TCC (unlike System Events key code).
- * Without this, keys land on Decker/Cursor and the video never sees them.
+ * `tell app to activate` does not need keystroke TCC.
  */
 async function activateVideoTarget() {
   const apps = [
@@ -152,7 +135,7 @@ async function activateVideoTarget() {
       const out = await runAppleScript([
         `if application "${safe}" is running then`,
         `tell application "${safe}" to activate`,
-        'delay 0.05',
+        'delay 0.08',
         `return "${safe}"`,
         'end if',
       ]);
@@ -167,8 +150,27 @@ async function activateVideoTarget() {
   return null;
 }
 
+function appleKeyLine(keyCode, mods) {
+  if (!mods.length) return `key code ${keyCode}`;
+  const mapped = mods
+    .map((m) => ({ cmd: 'command down', opt: 'option down', shift: 'shift down', ctrl: 'control down' }[m]))
+    .filter(Boolean);
+  return `key code ${keyCode} using {${mapped.join(', ')}}`;
+}
+
+/** Classic path that used to work: System Events key code (needs Accessibility on osascript/node). */
+async function pressFrontmostKeyAppleScript(keyCode, mods = []) {
+  const keyLine = appleKeyLine(keyCode, mods);
+  await runAppleScript([
+    'tell application "System Events"',
+    'tell (first application process whose frontmost is true)',
+    keyLine,
+    'end tell',
+    'end tell',
+  ]);
+}
+
 async function videoKey(keyCode, { media } = {}) {
-  await assertBridgeAccessibility();
   await activateVideoTarget();
   if (media) {
     try {
@@ -183,7 +185,7 @@ async function videoKey(keyCode, { media } = {}) {
 async function pressShortcut(appName, keyCode, mods = []) {
   const safeName = escapeAppleScriptString(appName);
   await runAppleScript([`tell application "${safeName}" to activate`, 'delay 0.08']);
-  await pressKeyCode(keyCode, mods);
+  await pressFrontmostKey(keyCode, mods);
 }
 
 async function pressChromeShortcut(keyCode, mods = []) {
@@ -191,57 +193,57 @@ async function pressChromeShortcut(keyCode, mods = []) {
     'tell application "Google Chrome" to activate',
     'delay 0.1',
   ]);
-  await pressKeyCode(keyCode, mods);
+  await pressFrontmostKey(keyCode, mods);
 }
 
-/** Send a key to whatever app is currently in front (browser, player, etc.). */
+/** Send a key to the frontmost app. Prefer AppleScript first (original working path),
+ * then DeckerMac bridge. Never block solely on DeckerMac AXIsProcessTrusted. */
 async function pressFrontmostKey(keyCode, usingMods = '') {
-  // Prefer DeckerMac CGEvent path. AppleScript System Events fails with
-  // "osascript is not allowed to send keystrokes (1002)" unless node/osascript
-  // itself is trusted — volume still works because it never sends keys.
   const mods = Array.isArray(usingMods)
     ? usingMods
     : bridgeModsFromApple(usingMods);
+
+  let appleErr;
+  try {
+    await pressFrontmostKeyAppleScript(keyCode, mods);
+    return;
+  } catch (error) {
+    appleErr = error;
+  }
+
   try {
     await pressKeyCode(keyCode, mods);
     return;
   } catch (bridgeErr) {
-    const keyLine = mods.length
-      ? `key code ${keyCode} using {${mods
-          .map((m) =>
-            ({ cmd: 'command down', opt: 'option down', shift: 'shift down', ctrl: 'control down' }[m] || '')
-          )
-          .filter(Boolean)
-          .join(', ')}}`
-      : `key code ${keyCode}`;
-    try {
-      await runAppleScript([
-        'tell application "System Events"',
-        'tell (first application process whose frontmost is true)',
-        keyLine,
-        'end tell',
-        'end tell',
-      ]);
-    } catch (error) {
-      const msg = String(error.message || error);
-      if (msg.includes('1002') || msg.includes('not allowed to send keystrokes')) {
-        throw new Error(
-          `Keystrokes blocked (TCC 1002). Enable Accessibility for Decker (and reopen ./mac/run.sh). Bridge: ${bridgeErr.message}`
-        );
-      }
-      throw error;
+    const a = String(appleErr?.message || appleErr);
+    const b = String(bridgeErr.message || bridgeErr);
+    if (/1002|not allowed to send keystrokes|accessibility/i.test(`${a}\n${b}`)) {
+      throw new Error(
+        `Keystrokes blocked. Enable Accessibility for both: (1) Decker  (2) node / osascript. Apple: ${a} | Bridge: ${b}`
+      );
     }
+    throw new Error(`Key failed. Apple: ${a} | Bridge: ${b}`);
   }
 }
 
 async function logAccessibilityStatus() {
+  // Functional probe — don't trust DeckerMac AXIsProcessTrusted alone (adhoc false negatives).
   try {
-    await assertBridgeAccessibility();
-    logEvent('✓', C.green, 'Accessibility: DeckerMac trusted (keys can reach apps)');
+    await pressFrontmostKeyAppleScript(63);
+    logEvent('✓', C.green, 'Accessibility: AppleScript keystrokes OK');
     return;
-  } catch (error) {
-    console.log(`\n  ${C.red}⚠${C.reset}  ${error.message}`);
-    console.log(`      Volume still works. Play / seek / type will NOT until Decker is enabled.\n`);
+  } catch (appleErr) {
+    try {
+      await pressKeyCode(63);
+      logEvent('✓', C.green, 'Accessibility: DeckerMac bridge keystrokes OK');
+      return;
+    } catch (bridgeErr) {
+      console.log(`\n  ${C.yellow}⚠${C.reset}  Keystroke probe failed`);
+      console.log(`      AppleScript: ${appleErr.message}`);
+      console.log(`      Bridge: ${bridgeErr.message}`);
+      console.log(`      System Settings → Privacy & Security → Accessibility`);
+      console.log(`      Enable: Decker  AND  node (${process.execPath})\n`);
+    }
   }
 }
 
