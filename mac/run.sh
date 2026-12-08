@@ -15,27 +15,39 @@ BUNDLE_ID="com.decker.mac"
 
 export DECKER_ROOT="$ROOT_DIR"
 
-echo "Building DeckerMac…"
-swiftc -O -parse-as-library \
-  -framework AppKit \
-  -framework Network \
-  -o "$BIN" \
-  "$MAC_DIR/DeckerMac.swift"
-
-# Update the .app in place — recreating the bundle path every time breaks
-# macOS Accessibility TCC binding for ad-hoc apps.
-mkdir -p "$MACOS_DIR" "$RESOURCES"
-cp "$BIN" "$MACOS_DIR/DeckerMac"
-chmod +x "$MACOS_DIR/DeckerMac"
-
-if [[ -f "$ICON_ICNS" ]]; then
-  cp "$ICON_ICNS" "$RESOURCES/AppIcon.icns"
-fi
-if [[ -f "$ICON_PNG" ]]; then
-  cp "$ICON_PNG" "$RESOURCES/AppIcon.png"
+SRC="$MAC_DIR/DeckerMac.swift"
+STAMP="$MAC_DIR/.decker-source.sha"
+SRC_HASH="$(shasum -a 256 "$SRC" | awk '{print $1}')"
+PREV_HASH="$(cat "$STAMP" 2>/dev/null || true)"
+NEED_BUILD=1
+# Skip rebuild/re-sign when source hash matches. Re-signing every launch
+# drops Accessibility TCC for ad-hoc apps and pops System Settings.
+if [[ -f "$MACOS_DIR/DeckerMac" && -f "$PLIST" && "$SRC_HASH" == "$PREV_HASH" ]]; then
+  NEED_BUILD=0
 fi
 
-cat > "$PLIST" <<EOF
+if [[ "$NEED_BUILD" == "1" ]]; then
+  echo "Building DeckerMac…"
+  swiftc -O -parse-as-library \
+    -framework AppKit \
+    -framework Network \
+    -o "$BIN" \
+    "$SRC"
+
+  # Update the .app in place — recreating the bundle path every time breaks
+  # macOS Accessibility TCC binding for ad-hoc apps.
+  mkdir -p "$MACOS_DIR" "$RESOURCES"
+  cp "$BIN" "$MACOS_DIR/DeckerMac"
+  chmod +x "$MACOS_DIR/DeckerMac"
+
+  if [[ -f "$ICON_ICNS" ]]; then
+    cp "$ICON_ICNS" "$RESOURCES/AppIcon.icns"
+  fi
+  if [[ -f "$ICON_PNG" ]]; then
+    cp "$ICON_PNG" "$RESOURCES/AppIcon.png"
+  fi
+
+  cat > "$PLIST" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -47,9 +59,9 @@ cat > "$PLIST" <<EOF
   <key>CFBundleIdentifier</key>
   <string>${BUNDLE_ID}</string>
   <key>CFBundleVersion</key>
-  <string>0.1.3</string>
+  <string>0.1.4</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.1.3</string>
+  <string>0.1.4</string>
   <key>CFBundleExecutable</key>
   <string>DeckerMac</string>
   <key>CFBundlePackageType</key>
@@ -66,8 +78,12 @@ cat > "$PLIST" <<EOF
 </plist>
 EOF
 
-echo "Signing ${BUNDLE_ID}…"
-codesign --force --deep --sign - --identifier "$BUNDLE_ID" "$APP_DIR"
+  echo "Signing ${BUNDLE_ID}…"
+  codesign --force --deep --sign - --identifier "$BUNDLE_ID" "$APP_DIR"
+  printf '%s\n' "$SRC_HASH" > "$STAMP"
+else
+  echo "Build/sign skipped - DeckerMac.swift unchanged (keeps Accessibility trust)"
+fi
 xattr -dr com.apple.quarantine "$APP_DIR" 2>/dev/null || true
 
 # Free ports so the window app can own agent + Expo
@@ -78,17 +94,19 @@ lsof -tiTCP:4242 -sTCP:LISTEN 2>/dev/null | xargs kill -9 2>/dev/null || true
 lsof -tiTCP:8081 -sTCP:LISTEN 2>/dev/null | xargs kill -9 2>/dev/null || true
 sleep 0.4
 
-echo "Opening Decker window…"
+echo "Opening Decker window..."
 open "$APP_DIR"
 
 cat <<'TIP'
 
 Decker Mac window:
-  • Start everything / Restart / Stop
-  • Shows exp://IP:8081 for Expo Go
-  • Logs: ~/Library/Logs/decker-mac-agent.log
+  - Start everything / Restart / Stop / Test terminal
+  - Accessibility opens only via Grant Accessibility button (not on every launch)
+  - Shows exp://IP:8081 for Expo Go
+  - Logs: ~/Library/Logs/decker-mac-agent.log
           ~/Library/Logs/decker-mac-expo.log
+          ~/Library/Logs/decker-mac-events.log
 
-Phone Settings (trackpad sensitivity): hamburger menu → Settings
+Phone Settings (trackpad sensitivity): hamburger menu -> Settings
 
 TIP

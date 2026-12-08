@@ -8,5 +8,8 @@ logs/
 agent/decker-pointer
 mac/DeckerMac
 mac/DeckerMac.app/
+mac/.decker-source.sha
+mac/.decker-binary.sha
+
 mac/assets/AppIcon.iconset/
 diagram/

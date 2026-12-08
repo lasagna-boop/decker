@@ -10,6 +10,10 @@ private let pointerBridgePort: NWEndpoint.Port = 4243
 private let agentHealthURL = URL(string: "http://127.0.0.1:\(agentPort)/health")!
 private let expoProbeURL = URL(string: "http://127.0.0.1:\(expoPort)")!
 
+protocol BridgeEventLogging: AnyObject {
+  func bridgeDidEvent(_ line: String)
+}
+
 /// Agent talks here so HID events are posted by DeckerMac itself (Accessibility).
 /// Line protocol:
 ///   `ping`
@@ -22,6 +26,10 @@ private let expoProbeURL = URL(string: "http://127.0.0.1:\(expoPort)")!
 /// Keys must NOT go through osascript/System Events — that hits TCC error 1002 when
 /// only DeckerMac (not node/osascript) is trusted for Accessibility.
 final class PointerBridge {
+  weak var eventLog: BridgeEventLogging?
+  /// When false, high-frequency `move` lines are omitted from the test terminal.
+  var logMoves = false
+
   private var listener: NWListener?
   private let queue = DispatchQueue(label: "com.decker.mac.pointer")
   private var tracked = CGPoint.zero
@@ -93,6 +101,54 @@ final class PointerBridge {
     }
   }
 
+  private func emit(_ message: String, isMove: Bool = false) {
+    if isMove, !logMoves { return }
+    let stamp = Self.timeFormatter.string(from: Date())
+    let row = "\(stamp)  \(message)"
+    DispatchQueue.main.async { [weak self] in
+      self?.eventLog?.bridgeDidEvent(row)
+    }
+    if let handle = Self.logFileHandle() {
+      if let data = (row + "\n").data(using: .utf8) {
+        handle.write(data)
+      }
+    }
+  }
+
+  private static let timeFormatter: DateFormatter = {
+    let f = DateFormatter()
+    f.locale = Locale(identifier: "en_US_POSIX")
+    f.dateFormat = "HH:mm:ss.SSS"
+    return f
+  }()
+
+  private static func logFileHandle() -> FileHandle? {
+    let url = FileManager.default.homeDirectoryForCurrentUser
+      .appendingPathComponent("Library/Logs/decker-mac-events.log")
+    if !FileManager.default.fileExists(atPath: url.path) {
+      FileManager.default.createFile(atPath: url.path, contents: nil)
+    }
+    guard let handle = try? FileHandle(forWritingTo: url) else { return nil }
+    _ = try? handle.seekToEnd()
+    return handle
+  }
+
+  private static func keyLabel(_ code: UInt16) -> String {
+    switch code {
+    case 49: return "Space"
+    case 36: return "Return"
+    case 51: return "Delete"
+    case 53: return "Esc"
+    case 123: return "←"
+    case 124: return "→"
+    case 125: return "↓"
+    case 126: return "↑"
+    case 48: return "Tab"
+    case 63: return "Fn"
+    default: return "code \(code)"
+    }
+  }
+
   private func handleLine(_ line: String) -> String {
     let parts = line.split(whereSeparator: { $0.isWhitespace }).map(String.init)
     guard let cmd = parts.first?.lowercased() else { return "ERR empty" }
@@ -106,34 +162,45 @@ final class PointerBridge {
           return "ERR usage: move dx dy"
         }
         postMove(dx: dx, dy: dy)
+        emit("MOVE  dx=\(dx) dy=\(dy)  →  (\(Int(tracked.x)), \(Int(tracked.y)))", isMove: true)
         return "OK"
       case "click":
         let button = (parts.count >= 2 ? parts[1] : "left").lowercased()
         postClick(right: button == "right")
+        emit("CLICK \(button.uppercased())  @ (\(Int(tracked.x)), \(Int(tracked.y)))")
         return "OK"
       case "scroll":
         guard parts.count >= 2, let lines = Int(parts[1]) else {
           return "ERR usage: scroll n"
         }
         postScroll(lines: lines)
+        emit("SCROLL  lines=\(lines)")
         return "OK"
       case "key":
         guard parts.count >= 2, let code = UInt16(parts[1]) else {
           return "ERR usage: key <keycode> [cmd|opt|shift|ctrl]*"
         }
         var flags: CGEventFlags = []
+        var modNames: [String] = []
         for token in parts.dropFirst(2) {
           switch token.lowercased() {
-          case "cmd", "command": flags.insert(.maskCommand)
-          case "opt", "option", "alt": flags.insert(.maskAlternate)
-          case "shift": flags.insert(.maskShift)
-          case "ctrl", "control": flags.insert(.maskControl)
-          case "fn": flags.insert(.maskSecondaryFn)
+          case "cmd", "command":
+            flags.insert(.maskCommand); modNames.append("⌘")
+          case "opt", "option", "alt":
+            flags.insert(.maskAlternate); modNames.append("⌥")
+          case "shift":
+            flags.insert(.maskShift); modNames.append("⇧")
+          case "ctrl", "control":
+            flags.insert(.maskControl); modNames.append("⌃")
+          case "fn":
+            flags.insert(.maskSecondaryFn); modNames.append("fn")
           default:
             return "ERR unknown modifier \(token)"
           }
         }
         postKey(code: code, flags: flags)
+        let mods = modNames.isEmpty ? "" : modNames.joined() + " "
+        emit("KEY  \(mods)\(Self.keyLabel(code))")
         return "OK"
       case "type":
         // Everything after "type " is literal text (may contain spaces).
@@ -144,10 +211,28 @@ final class PointerBridge {
         if text.first?.isWhitespace == true { text = String(text.drop(while: { $0.isWhitespace })) }
         guard !text.isEmpty else { return "ERR usage: type <text>" }
         postType(text)
+        let preview = text.count > 80 ? String(text.prefix(80)) + "…" : text
+        emit("TYPE  \"\(preview.replacingOccurrences(of: "\n", with: "\\n"))\"")
         return "OK"
       default:
+        emit("ERR  unknown \(cmd)")
         return "ERR unknown \(cmd)"
       }
+    }
+  }
+
+  /// Local self-test from the Test Terminal UI (same path as the phone).
+  func selfTestKey(_ code: UInt16, flags: CGEventFlags = []) {
+    DispatchQueue.main.async {
+      self.postKey(code: code, flags: flags)
+      self.emit("KEY  \(Self.keyLabel(code))  (self-test)")
+    }
+  }
+
+  func selfTestClick(right: Bool) {
+    DispatchQueue.main.async {
+      self.postClick(right: right)
+      self.emit("CLICK \(right ? "RIGHT" : "LEFT")  (self-test)  @ (\(Int(self.tracked.x)), \(Int(self.tracked.y)))")
     }
   }
 
@@ -332,8 +417,9 @@ enum DeckerMacMain {
   }
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, BridgeEventLogging {
   private var window: NSWindow!
+  private var testWindow: NSWindow?
   private var agentProcess: Process?
   private var expoProcess: Process?
   private var startedAgentByUs = false
@@ -345,6 +431,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
   private var localIP = "—"
   private var agentRunning = false
   private var expoRunning = false
+  private var axTrusted = false
 
   private let brandLabel = NSTextField(labelWithString: "DECKER")
   private let statusDot = NSView()
@@ -353,9 +440,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
   private let agentLine = NSTextField(labelWithString: "Agent · …")
   private let expoLine = NSTextField(labelWithString: "Expo · …")
   private let phoneLine = NSTextField(labelWithString: "Phone · …")
+  private let axLine = NSTextField(labelWithString: "Accessibility · …")
   private let hintLabel = NSTextField(wrappingLabelWithString: "Starting agent + Expo so your iPhone can connect…")
   private let primaryButton = NSButton(title: "Start everything", target: nil, action: nil)
   private let restartButton = NSButton(title: "Restart", target: nil, action: nil)
+  private let testTerminalButton = NSButton(title: "Test terminal", target: nil, action: nil)
+  private let axButton = NSButton(title: "Grant Accessibility", target: nil, action: nil)
+
+  private let testLogView = NSTextView()
+  private let logMovesCheckbox = NSButton(checkboxWithTitle: "Log pointer moves", target: nil, action: nil)
 
   private lazy var repoRoot: URL = {
     if let env = ProcessInfo.processInfo.environment["DECKER_ROOT"], !env.isEmpty {
@@ -382,19 +475,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
   func applicationDidFinishLaunching(_ notification: Notification) {
     applyAppIcon()
-    promptAccessibilityQuietly()
+    // Silent trust check only — never auto-open System Settings on launch.
+    refreshAccessibilityStatus(prompt: false)
+    pointerBridge.eventLog = self
     pointerBridge.start()
     buildWindow()
+    buildTestTerminal()
     startEverything()
     refreshStatus()
 
     let timer = Timer(timeInterval: 1.5, repeats: true) { [weak self] _ in
       self?.refreshStatus()
+      self?.refreshAccessibilityStatus(prompt: false)
     }
     RunLoop.main.add(timer, forMode: .common)
     pollTimer = timer
 
     NSApp.activate(ignoringOtherApps: true)
+    showTestTerminal()
+    bridgeDidEvent("—— Decker test terminal ready · keys/clicks/scrolls land here ——")
   }
 
   private func applyAppIcon() {
@@ -424,7 +523,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
   // MARK: - Window UI
 
   private func buildWindow() {
-    let size = NSSize(width: 400, height: 540)
+    let size = NSSize(width: 400, height: 620)
     window = NSWindow(
       contentRect: NSRect(origin: .zero, size: size),
       styleMask: [.titled, .closable, .miniaturizable],
@@ -475,6 +574,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     expoLine.alignment = .center
     configureMeta(phoneLine, size: 12, weight: .regular, color: Palette.cyan)
     phoneLine.alignment = .center
+    configureMeta(axLine, size: 12, weight: .medium, color: Palette.dim)
+    axLine.alignment = .center
 
     hintLabel.font = NSFont.systemFont(ofSize: 12, weight: .regular)
     hintLabel.textColor = Palette.dim
@@ -489,6 +590,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     restartButton.target = self
     restartButton.action = #selector(restartEverything)
 
+    styleGhostButton(testTerminalButton)
+    testTerminalButton.target = self
+    testTerminalButton.action = #selector(showTestTerminal)
+
+    styleGhostButton(axButton)
+    axButton.target = self
+    axButton.action = #selector(grantAccessibility)
+
     let card = NSView()
     card.wantsLayer = true
     card.layer?.backgroundColor = Palette.panel.cgColor
@@ -496,7 +605,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     card.layer?.borderWidth = 1
     card.layer?.borderColor = Palette.line.cgColor
 
-    let cardStack = NSStackView(views: [statusRow, nameLabel, agentLine, expoLine, phoneLine])
+    let cardStack = NSStackView(views: [statusRow, nameLabel, agentLine, expoLine, phoneLine, axLine])
     cardStack.orientation = .vertical
     cardStack.alignment = .centerX
     cardStack.spacing = 10
@@ -504,7 +613,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     cardStack.translatesAutoresizingMaskIntoConstraints = false
     card.addSubview(cardStack)
 
-    let buttons = NSStackView(views: [primaryButton, restartButton])
+    let buttons = NSStackView(views: [primaryButton, restartButton, testTerminalButton, axButton])
     buttons.orientation = .vertical
     buttons.spacing = 10
 
@@ -530,10 +639,104 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
       buttons.widthAnchor.constraint(equalTo: outer.widthAnchor),
       primaryButton.heightAnchor.constraint(equalToConstant: 44),
       restartButton.heightAnchor.constraint(equalToConstant: 40),
+      testTerminalButton.heightAnchor.constraint(equalToConstant: 40),
+      axButton.heightAnchor.constraint(equalToConstant: 40),
     ])
 
     window.contentView = root
     window.makeKeyAndOrderFront(nil)
+  }
+
+  private func buildTestTerminal() {
+    let size = NSSize(width: 560, height: 420)
+    let win = NSWindow(
+      contentRect: NSRect(origin: .zero, size: size),
+      styleMask: [.titled, .closable, .miniaturizable, .resizable],
+      backing: .buffered,
+      defer: false
+    )
+    win.title = "Decker · Test terminal"
+    win.isReleasedWhenClosed = false
+    win.backgroundColor = Palette.bg
+    win.minSize = NSSize(width: 420, height: 280)
+
+    let root = NSView(frame: NSRect(origin: .zero, size: size))
+    root.wantsLayer = true
+    root.layer?.backgroundColor = Palette.bg.cgColor
+
+    let header = NSTextField(labelWithString: "KEYSTROKE / EVENT LOG")
+    header.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .bold)
+    header.textColor = Palette.cyan
+
+    testLogView.isEditable = false
+    testLogView.isRichText = false
+    testLogView.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
+    testLogView.textColor = Palette.cream
+    testLogView.backgroundColor = Palette.panel
+    testLogView.insertionPointColor = Palette.cyan
+    testLogView.string = ""
+    let scroll = NSScrollView()
+    scroll.hasVerticalScroller = true
+    scroll.borderType = .noBorder
+    scroll.drawsBackground = false
+    scroll.documentView = testLogView
+    scroll.wantsLayer = true
+    scroll.layer?.cornerRadius = 10
+    scroll.layer?.borderWidth = 1
+    scroll.layer?.borderColor = Palette.line.cgColor
+
+    logMovesCheckbox.state = .off
+    logMovesCheckbox.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+    logMovesCheckbox.contentTintColor = Palette.dim
+    logMovesCheckbox.target = self
+    logMovesCheckbox.action = #selector(toggleLogMoves)
+
+    let clearBtn = NSButton(title: "Clear", target: self, action: #selector(clearTestLog))
+    styleGhostButton(clearBtn)
+    let spaceBtn = NSButton(title: "Space", target: self, action: #selector(selfTestSpace))
+    styleGhostButton(spaceBtn)
+    let leftBtn = NSButton(title: "←", target: self, action: #selector(selfTestLeft))
+    styleGhostButton(leftBtn)
+    let rightBtn = NSButton(title: "→", target: self, action: #selector(selfTestRight))
+    styleGhostButton(rightBtn)
+    let clickBtn = NSButton(title: "Click", target: self, action: #selector(selfTestClick))
+    styleGhostButton(clickBtn)
+
+    let probes = NSStackView(views: [spaceBtn, leftBtn, rightBtn, clickBtn, clearBtn])
+    probes.orientation = .horizontal
+    probes.spacing = 8
+    probes.distribution = .fillEqually
+
+    let stack = NSStackView(views: [header, scroll, logMovesCheckbox, probes])
+    stack.orientation = .vertical
+    stack.spacing = 10
+    stack.translatesAutoresizingMaskIntoConstraints = false
+    root.addSubview(stack)
+
+    NSLayoutConstraint.activate([
+      stack.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 16),
+      stack.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -16),
+      stack.topAnchor.constraint(equalTo: root.topAnchor, constant: 16),
+      stack.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -16),
+      scroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 240),
+      spaceBtn.heightAnchor.constraint(equalToConstant: 34),
+      leftBtn.heightAnchor.constraint(equalToConstant: 34),
+      rightBtn.heightAnchor.constraint(equalToConstant: 34),
+      clickBtn.heightAnchor.constraint(equalToConstant: 34),
+      clearBtn.heightAnchor.constraint(equalToConstant: 34),
+    ])
+
+    win.contentView = root
+    // Place to the right of the main Decker window.
+    if let main = window {
+      var frame = win.frame
+      frame.origin.x = main.frame.maxX + 16
+      frame.origin.y = main.frame.maxY - frame.height
+      win.setFrame(frame, display: false)
+    } else {
+      win.center()
+    }
+    testWindow = win
   }
 
   private func configureMeta(_ field: NSTextField, size: CGFloat, weight: NSFont.Weight, color: NSColor) {
@@ -610,6 +813,80 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     } else {
       phoneLine.stringValue = "Phone link · waiting"
       phoneLine.textColor = Palette.dim
+    }
+
+    if axTrusted {
+      axLine.stringValue = "Accessibility · granted"
+      axLine.textColor = Palette.green
+      axButton.isHidden = true
+    } else {
+      axLine.stringValue = "Accessibility · needed for keys/clicks"
+      axLine.textColor = Palette.red
+      axButton.isHidden = false
+    }
+  }
+
+  // MARK: - Test terminal + Accessibility
+
+  func bridgeDidEvent(_ line: String) {
+    let text = testLogView.string
+    let next = text.isEmpty ? line : text + "\n" + line
+    // Keep the last ~2000 lines so the view stays snappy.
+    let trimmed: String
+    let parts = next.split(separator: "\n", omittingEmptySubsequences: false)
+    if parts.count > 2000 {
+      trimmed = parts.suffix(2000).joined(separator: "\n")
+    } else {
+      trimmed = next
+    }
+    testLogView.string = trimmed
+    testLogView.scrollToEndOfDocument(nil)
+  }
+
+  @objc private func showTestTerminal() {
+    guard let testWindow else { return }
+    testWindow.makeKeyAndOrderFront(nil)
+  }
+
+  @objc private func clearTestLog() {
+    testLogView.string = ""
+    bridgeDidEvent("—— log cleared ——")
+  }
+
+  @objc private func toggleLogMoves() {
+    pointerBridge.logMoves = logMovesCheckbox.state == .on
+    bridgeDidEvent(pointerBridge.logMoves ? "—— pointer moves ON ——" : "—— pointer moves OFF ——")
+  }
+
+  @objc private func selfTestSpace() { pointerBridge.selfTestKey(49) }
+  @objc private func selfTestLeft() { pointerBridge.selfTestKey(123) }
+  @objc private func selfTestRight() { pointerBridge.selfTestKey(124) }
+  @objc private func selfTestClick() { pointerBridge.selfTestClick(right: false) }
+
+  @objc private func grantAccessibility() {
+    // Only open Settings when the user asks — never on launch.
+    refreshAccessibilityStatus(prompt: true)
+    openAccessibilitySettings()
+    bridgeDidEvent("—— opened Accessibility settings · enable Decker, then return ——")
+  }
+
+  private func refreshAccessibilityStatus(prompt: Bool) {
+    if prompt {
+      let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+      axTrusted = AXIsProcessTrustedWithOptions(opts)
+    } else {
+      axTrusted = AXIsProcessTrusted()
+    }
+    renderUI()
+  }
+
+  private func openAccessibilitySettings() {
+    let candidates = [
+      "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+      "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Accessibility",
+    ]
+    for raw in candidates {
+      if let url = URL(string: raw), NSWorkspace.shared.open(url) { return }
     }
   }
 
@@ -913,12 +1190,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
       }
     }
     return address
-  }
-
-  private func promptAccessibilityQuietly() {
-    if AXIsProcessTrusted() { return }
-    let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
-    _ = AXIsProcessTrustedWithOptions(opts)
   }
 
   private func presentAlert(title: String, message: String) {
