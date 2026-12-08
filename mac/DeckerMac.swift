@@ -26,9 +26,34 @@ protocol BridgeEventLogging: AnyObject {
 /// Keys must NOT go through osascript/System Events — that hits TCC error 1002 when
 /// only DeckerMac (not node/osascript) is trusted for Accessibility.
 final class PointerBridge {
+  /// How phone moves are delivered; switchable from the test terminal to find
+  /// which one makes macOS reveal the menu bar / auto-hide Dock.
+  enum EdgeMode: Int, CaseIterable {
+    case warpAndMove, eventOnly, eventPush, hidPush
+
+    var label: String {
+      switch self {
+      case .warpAndMove: return "A warp+move"
+      case .eventOnly: return "B event only"
+      case .eventPush: return "C event push"
+      case .hidPush: return "D HID push"
+      }
+    }
+  }
+
   weak var eventLog: BridgeEventLogging?
   /// When false, high-frequency `move` lines are omitted from the test terminal.
   var logMoves = false
+  /// Read and written on the main thread only (moves run inside main.sync).
+  var edgeMode: EdgeMode = .warpAndMove {
+    didSet { lastEdge = nil }
+  }
+  private var lastEdge: String?
+  private let hidSource: CGEventSource? = {
+    let src = CGEventSource(stateID: .hidSystemState)
+    src?.localEventsSuppressionInterval = 0
+    return src
+  }()
 
   private var listener: NWListener?
   private let queue = DispatchQueue(label: "com.decker.mac.pointer")
@@ -99,6 +124,11 @@ final class PointerBridge {
       }
       self.receive(on: connection, buffer: next)
     }
+  }
+
+  /// Lines from the app (not the phone) that should land in the same event log.
+  func log(_ message: String) {
+    emit(message)
   }
 
   private func emit(_ message: String, isMove: Bool = false) {
@@ -304,9 +334,9 @@ final class PointerBridge {
     }
   }
 
-  private func postMouseMoved(at loc: CGPoint, dx: Int, dy: Int) {
+  private func postMouseMoved(at loc: CGPoint, dx: Int, dy: Int, via override: CGEventSource? = nil) {
     // NULL source matches Barrier; also try our configured source.
-    let sources: [CGEventSource?] = [nil, source]
+    let sources: [CGEventSource?] = override.map { [$0] } ?? [nil, source]
     for src in sources {
       guard let move = CGEvent(
         mouseEventSource: src,
@@ -350,13 +380,37 @@ final class PointerBridge {
     let atBottom = next.y >= screen.maxY - 1
     tracked = next
 
-    // Always warp so the on-screen cursor stays in sync (event-only from a
-    // background queue previously stuck ~50px shy of the edge → lag + no Dock).
-    CGWarpMouseCursorPosition(tracked)
     var eventDy = dy
     if atTop, dy <= 0 { eventDy = min(dy, -1) }
     if atBottom, dy >= 0 { eventDy = max(dy, 1) }
-    postMouseMoved(at: tracked, dx: dx, dy: eventDy)
+
+    // Event location one row past the wall, like a real mouse pushing into it;
+    // WindowServer clamps the cursor itself.
+    var pushed = tracked
+    if atTop { pushed.y = screen.minY - 1 }
+    if atBottom { pushed.y = screen.maxY }
+
+    switch edgeMode {
+    case .warpAndMove:
+      // Warp keeps the on-screen cursor in sync (event-only from a background
+      // queue once stuck ~50px shy of the edge; moves now run on main).
+      CGWarpMouseCursorPosition(tracked)
+      postMouseMoved(at: tracked, dx: dx, dy: eventDy)
+    case .eventOnly:
+      postMouseMoved(at: tracked, dx: dx, dy: eventDy)
+    case .eventPush:
+      postMouseMoved(at: pushed, dx: dx, dy: eventDy)
+    case .hidPush:
+      postMouseMoved(at: pushed, dx: dx, dy: eventDy, via: hidSource)
+    }
+
+    let edge = atTop ? "TOP" : atBottom ? "BOTTOM" : nil
+    if edge != lastEdge {
+      lastEdge = edge
+      if let edge {
+        emit("EDGE  \(edge)  mode=\(edgeMode.label)  @ (\(Int(tracked.x)), \(Int(tracked.y)))")
+      }
+    }
   }
 
   private func postClick(right: Bool) {
@@ -633,6 +687,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, BridgeEventLogging {
 
   private let testLogView = NSTextView()
   private let logMovesCheckbox = NSButton(checkboxWithTitle: "Log pointer moves", target: nil, action: nil)
+  private let edgeModePopup = NSPopUpButton(frame: .zero, pullsDown: false)
+  private var dockWatchTimer: Timer?
+  private var dockShown: Bool?
 
   private lazy var repoRoot: URL = {
     if let env = ProcessInfo.processInfo.environment["DECKER_ROOT"], !env.isEmpty {
@@ -667,6 +724,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, BridgeEventLogging {
     buildTestTerminal()
     screenMonitor.onChange = { [weak self] info in self?.renderActiveScreen(info) }
     screenMonitor.start()
+    startDockWatch()
     startEverything()
     refreshStatus()
 
@@ -702,6 +760,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, BridgeEventLogging {
 
   func applicationWillTerminate(_ notification: Notification) {
     pollTimer?.invalidate()
+    dockWatchTimer?.invalidate()
     screenMonitor.stop()
     pointerBridge.stop()
     stopEverything(killOrphans: true)
@@ -896,7 +955,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, BridgeEventLogging {
     probes.spacing = 8
     probes.distribution = .fillEqually
 
-    let stack = NSStackView(views: [header, scroll, logMovesCheckbox, probes])
+    edgeModePopup.removeAllItems()
+    for mode in PointerBridge.EdgeMode.allCases {
+      edgeModePopup.addItem(withTitle: mode.label)
+      edgeModePopup.lastItem?.tag = mode.rawValue
+    }
+    edgeModePopup.selectItem(withTag: pointerBridge.edgeMode.rawValue)
+    edgeModePopup.target = self
+    edgeModePopup.action = #selector(changeEdgeMode)
+    let edgeLabel = NSTextField(labelWithString: "Phone edge mode")
+    edgeLabel.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+    edgeLabel.textColor = Palette.dim
+    let edgeRow = NSStackView(views: [edgeLabel, edgeModePopup])
+    edgeRow.orientation = .horizontal
+    edgeRow.spacing = 8
+
+    let stack = NSStackView(views: [header, scroll, logMovesCheckbox, edgeRow, probes])
     stack.orientation = .vertical
     stack.spacing = 10
     stack.translatesAutoresizingMaskIntoConstraints = false
@@ -1046,6 +1120,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, BridgeEventLogging {
     }
     testLogView.string = trimmed
     testLogView.scrollToEndOfDocument(nil)
+  }
+
+  @objc private func changeEdgeMode() {
+    guard let mode = PointerBridge.EdgeMode(rawValue: edgeModePopup.selectedTag()) else { return }
+    pointerBridge.edgeMode = mode
+    pointerBridge.log("EDGE MODE → \(mode.label)")
+  }
+
+  /// Read-only: logs when the Dock bar window (layer 20) goes on or off screen.
+  private func startDockWatch() {
+    let timer = Timer(timeInterval: 0.2, repeats: true) { [weak self] _ in
+      guard let self else { return }
+      let windows = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] ?? []
+      let shown = windows.contains {
+        ($0[kCGWindowOwnerName as String] as? String) == "Dock"
+          && ($0[kCGWindowLayer as String] as? Int) == Int(CGWindowLevelForKey(.dockWindow))
+          && (($0[kCGWindowIsOnscreen as String] as? Bool) ?? false)
+      }
+      guard shown != self.dockShown else { return }
+      let first = self.dockShown == nil
+      self.dockShown = shown
+      if !first {
+        let cursor = CGEvent(source: nil)?.location ?? .zero
+        self.pointerBridge.log("DOCK  \(shown ? "SHOWN" : "hidden")  cursor (\(Int(cursor.x)), \(Int(cursor.y)))")
+      }
+    }
+    RunLoop.main.add(timer, forMode: .common)
+    dockWatchTimer = timer
   }
 
   @objc private func showTestTerminal() {
