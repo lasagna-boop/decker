@@ -280,12 +280,20 @@ final class PointerBridge {
     return union.isNull ? CGDisplayBounds(CGMainDisplayID()) : union
   }
 
+  private func displayContaining(_ point: CGPoint) -> CGRect? {
+    var id: CGDirectDisplayID = 0
+    var count: UInt32 = 0
+    guard CGGetDisplaysWithPoint(point, 1, &id, &count) == .success, count > 0 else { return nil }
+    return CGDisplayBounds(id)
+  }
+
+  /// Keeps the point on a real display; off-display points are pulled onto the main one.
   private func clampToDisplays(_ point: CGPoint) -> CGPoint {
-    let bounds = displayBoundsUnion()
-    guard bounds.width > 0, bounds.height > 0 else { return point }
+    let screen = displayContaining(point) ?? CGDisplayBounds(CGMainDisplayID())
+    guard screen.width > 0, screen.height > 0 else { return point }
     return CGPoint(
-      x: min(max(point.x, bounds.minX), bounds.maxX - 0.5),
-      y: min(max(point.y, bounds.minY), bounds.maxY - 0.5)
+      x: min(max(point.x, screen.minX), screen.maxX - 0.5),
+      y: min(max(point.y, screen.minY), screen.maxY - 1)
     )
   }
 
@@ -318,16 +326,29 @@ final class PointerBridge {
   private func postMove(dx: Int, dy: Int) {
     guard dx != 0 || dy != 0 else { return }
     ensureTracked()
-    let bounds = displayBoundsUnion()
-    tracked.x += CGFloat(dx)
-    tracked.y += CGFloat(dy)
-    tracked = clampToDisplays(tracked)
+    // A stale `tracked` (physical mouse, or macOS refusing a warp) loses the cursor.
+    let real = readSystemLocation()
+    if abs(real.x - tracked.x) > 3 || abs(real.y - tracked.y) > 3 { tracked = real }
+    let start = displayContaining(tracked) ?? CGDisplayBounds(CGMainDisplayID())
 
-    // Pin exactly to the pixel that triggers auto-hide chrome.
-    let atTop = tracked.y <= bounds.minY + 1
-    let atBottom = tracked.y >= bounds.maxY - 1.5
-    if atTop { tracked.y = bounds.minY }
-    if atBottom { tracked.y = bounds.maxY - 1 }
+    // Left/right stay free so the cursor can cross onto a neighbouring display.
+    var next = CGPoint(x: tracked.x + CGFloat(dx), y: tracked.y + CGFloat(dy))
+    let union = displayBoundsUnion()
+    next.x = min(max(next.x, union.minX), union.maxX - 0.5)
+    let screen: CGRect
+    if let neighbour = displayContaining(CGPoint(x: next.x, y: tracked.y)) {
+      screen = neighbour
+    } else {
+      screen = start
+      next.x = min(max(next.x, start.minX), start.maxX - 0.5)
+    }
+
+    // Top/bottom are hard walls of the display the cursor is on, pinned to the
+    // exact rows that reveal the menu bar and auto-hide Dock.
+    next.y = min(max(next.y, screen.minY), screen.maxY - 1)
+    let atTop = next.y <= screen.minY
+    let atBottom = next.y >= screen.maxY - 1
+    tracked = next
 
     // Always warp so the on-screen cursor stays in sync (event-only from a
     // background queue previously stuck ~50px shy of the edge → lag + no Dock).
