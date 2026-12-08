@@ -464,6 +464,98 @@ final class PointerBridge {
   }
 }
 
+struct ActiveScreenInfo: Equatable {
+  let displayID: CGDirectDisplayID
+  let name: String
+  /// Global CG coordinates (top-left origin), same space the pointer bridge uses.
+  let bounds: CGRect
+  let pixelWidth: Int
+  let pixelHeight: Int
+  let screenCount: Int
+}
+
+/// Read-only: tracks which display holds the cursor. Never moves the cursor.
+final class ActiveScreenMonitor {
+  var onChange: ((ActiveScreenInfo?) -> Void)?
+  private(set) var current: ActiveScreenInfo?
+  private var monitors: [Any] = []
+  private var screenObserver: NSObjectProtocol?
+  private var fallbackTimer: Timer?
+
+  func start() {
+    let mask: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
+    if let global = NSEvent.addGlobalMonitorForEvents(matching: mask, handler: { [weak self] _ in self?.refresh() }) {
+      monitors.append(global)
+    }
+    if let local = NSEvent.addLocalMonitorForEvents(matching: mask, handler: { [weak self] event in
+      self?.refresh()
+      return event
+    }) {
+      monitors.append(local)
+    }
+    screenObserver = NotificationCenter.default.addObserver(
+      forName: NSApplication.didChangeScreenParametersNotification,
+      object: nil,
+      queue: .main
+    ) { [weak self] _ in self?.refresh(force: true) }
+    CGDisplayRegisterReconfigurationCallback(Self.reconfigured, Unmanaged.passUnretained(self).toOpaque())
+    // Warps (pointer bridge, lid close) emit no mouse events; cheap poll catches them.
+    let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in self?.refresh() }
+    RunLoop.main.add(timer, forMode: .common)
+    fallbackTimer = timer
+    refresh(force: true)
+  }
+
+  func stop() {
+    monitors.forEach { NSEvent.removeMonitor($0) }
+    monitors.removeAll()
+    if let screenObserver { NotificationCenter.default.removeObserver(screenObserver) }
+    CGDisplayRemoveReconfigurationCallback(Self.reconfigured, Unmanaged.passUnretained(self).toOpaque())
+    fallbackTimer?.invalidate()
+  }
+
+  private static let reconfigured: CGDisplayReconfigurationCallBack = { _, flags, userInfo in
+    guard let userInfo, !flags.contains(.beginConfigurationFlag) else { return }
+    let monitor = Unmanaged<ActiveScreenMonitor>.fromOpaque(userInfo).takeUnretainedValue()
+    DispatchQueue.main.async { monitor.refresh(force: true) }
+  }
+
+  func refresh(force: Bool = false) {
+    let next = Self.read()
+    guard force || next != current else { return }
+    current = next
+    onChange?(next)
+  }
+
+  static func read() -> ActiveScreenInfo? {
+    let cursor = CGEvent(source: nil)?.location ?? .zero
+    var activeCount: UInt32 = 0
+    CGGetActiveDisplayList(0, nil, &activeCount)
+
+    var id: CGDirectDisplayID = 0
+    var matches: UInt32 = 0
+    if CGGetDisplaysWithPoint(cursor, 1, &id, &matches) != .success || matches == 0 {
+      // Cursor can sit on the exclusive max edge right after a display vanishes.
+      id = CGMainDisplayID()
+    }
+    let bounds = CGDisplayBounds(id)
+    guard bounds.width > 0, bounds.height > 0 else { return nil }
+
+    let screen = NSScreen.screens.first {
+      ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == id
+    }
+    let mode = CGDisplayCopyDisplayMode(id)
+    return ActiveScreenInfo(
+      displayID: id,
+      name: screen?.localizedName ?? "Display \(id)",
+      bounds: bounds,
+      pixelWidth: mode?.pixelWidth ?? Int(bounds.width),
+      pixelHeight: mode?.pixelHeight ?? Int(bounds.height),
+      screenCount: Int(activeCount)
+    )
+  }
+}
+
 private enum Palette {
   static let bg = NSColor(calibratedRed: 0.07, green: 0.07, blue: 0.08, alpha: 1)
   static let panel = NSColor(calibratedRed: 0.11, green: 0.11, blue: 0.12, alpha: 1)
@@ -495,6 +587,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, BridgeEventLogging {
   private var startedExpoByUs = false
   private var pollTimer: Timer?
   private let pointerBridge = PointerBridge()
+  private let screenMonitor = ActiveScreenMonitor()
 
   private var macName = "Mac"
   private var localIP = "—"
@@ -510,6 +603,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, BridgeEventLogging {
   private let expoLine = NSTextField(labelWithString: "Expo · …")
   private let phoneLine = NSTextField(labelWithString: "Phone · …")
   private let axLine = NSTextField(labelWithString: "Accessibility · …")
+  private let screenLine = NSTextField(labelWithString: "Screen · …")
   private let hintLabel = NSTextField(wrappingLabelWithString: "Starting agent + Expo so your iPhone can connect…")
   private let primaryButton = NSButton(title: "Start everything", target: nil, action: nil)
   private let restartButton = NSButton(title: "Restart", target: nil, action: nil)
@@ -550,6 +644,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, BridgeEventLogging {
     pointerBridge.start()
     buildWindow()
     buildTestTerminal()
+    screenMonitor.onChange = { [weak self] info in self?.renderActiveScreen(info) }
+    screenMonitor.start()
     startEverything()
     refreshStatus()
 
@@ -585,6 +681,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, BridgeEventLogging {
 
   func applicationWillTerminate(_ notification: Notification) {
     pollTimer?.invalidate()
+    screenMonitor.stop()
     pointerBridge.stop()
     stopEverything(killOrphans: true)
   }
@@ -592,7 +689,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, BridgeEventLogging {
   // MARK: - Window UI
 
   private func buildWindow() {
-    let size = NSSize(width: 400, height: 620)
+    let size = NSSize(width: 400, height: 650)
     window = NSWindow(
       contentRect: NSRect(origin: .zero, size: size),
       styleMask: [.titled, .closable, .miniaturizable],
@@ -645,6 +742,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, BridgeEventLogging {
     phoneLine.alignment = .center
     configureMeta(axLine, size: 12, weight: .medium, color: Palette.dim)
     axLine.alignment = .center
+    configureMeta(screenLine, size: 12, weight: .medium, color: Palette.cream)
+    screenLine.alignment = .center
 
     hintLabel.font = NSFont.systemFont(ofSize: 12, weight: .regular)
     hintLabel.textColor = Palette.dim
@@ -674,7 +773,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, BridgeEventLogging {
     card.layer?.borderWidth = 1
     card.layer?.borderColor = Palette.line.cgColor
 
-    let cardStack = NSStackView(views: [statusRow, nameLabel, agentLine, expoLine, phoneLine, axLine])
+    let cardStack = NSStackView(views: [statusRow, nameLabel, agentLine, expoLine, phoneLine, axLine, screenLine])
     cardStack.orientation = .vertical
     cardStack.alignment = .centerX
     cardStack.spacing = 10
@@ -837,6 +936,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, BridgeEventLogging {
     button.contentTintColor = Palette.cream
     button.font = NSFont.systemFont(ofSize: 14, weight: .semibold)
     button.focusRingType = .none
+  }
+
+  private func renderActiveScreen(_ info: ActiveScreenInfo?) {
+    guard let info else {
+      screenLine.stringValue = "Screen · none"
+      screenLine.textColor = Palette.dim
+      return
+    }
+    let b = info.bounds
+    let size = "\(Int(b.width))×\(Int(b.height))"
+    let pixels = "\(info.pixelWidth)×\(info.pixelHeight) px"
+    let of = info.screenCount > 1 ? " · 1 of \(info.screenCount)" : ""
+    screenLine.stringValue = "Screen · \(info.name) · \(size) (\(pixels))\(of)"
+    screenLine.textColor = Palette.cream
+    bridgeDidEvent("SCREEN  \(info.name)  \(size) at (\(Int(b.minX)),\(Int(b.minY)))  \(pixels)  displays=\(info.screenCount)")
   }
 
   private func renderUI() {
