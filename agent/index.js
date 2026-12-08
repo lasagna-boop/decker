@@ -392,61 +392,8 @@ async function pointerMove(dx, dy) {
   await runPointer(['move', x, y]);
 }
 
-async function readPointerPos() {
-  try {
-    const line = await runPointerBridge('pos');
-    const match = String(line).match(/(-?\d+)\s*,\s*(-?\d+)/);
-    if (match) return { x: Number(match[1]), y: Number(match[2]) };
-  } catch {
-    // bridge down
-  }
-  try {
-    await ensurePointerBinary();
-    const out = await shell(`"${POINTER_BIN}" pos`);
-    const match = String(out).match(/(-?\d+)\s*,\s*(-?\d+)/);
-    if (match) return { x: Number(match[1]), y: Number(match[2]) };
-  } catch {
-    // ignore
-  }
-  return null;
-}
-
-/** System Events click-at — reaches browsers/mouse-testers when CGEvent HID is dropped. */
-async function appleClickAt(x, y, right = false) {
-  const xi = Math.round(Number(x));
-  const yi = Math.round(Number(y));
-  if (right) {
-    // `right click at` is flaky in AS; control+click is the reliable equivalent.
-    await runAppleScript([
-      'tell application "System Events"',
-      'key down control',
-      `click at {${xi}, ${yi}}`,
-      'key up control',
-      'end tell',
-    ]);
-    return;
-  }
-  await runAppleScript([
-    'tell application "System Events"',
-    `click at {${xi}, ${yi}}`,
-    'end tell',
-  ]);
-}
-
 async function pointerClick(button = 1) {
-  const right = button === 2;
-  const pos = await readPointerPos();
-  if (pos) {
-    try {
-      await appleClickAt(pos.x, pos.y, right);
-      logEvent('✓', C.green, `click ${right ? 'right' : 'left'} via System Events @ ${pos.x},${pos.y}`);
-      return;
-    } catch (error) {
-      logEvent('…', C.yellow, `System Events click failed: ${error.message}`);
-    }
-  }
-  // Fallback: DeckerMac / decker-pointer CGEvent (may be ignored without true AX).
-  await runPointer(['click', right ? 'right' : 'left']);
+  await runPointer(['click', button === 2 ? 'right' : 'left']);
 }
 
 async function pointerScroll(dy) {
