@@ -9,10 +9,13 @@ import {
   LayoutChangeEvent,
 } from 'react-native';
 import { TRACKPAD_SENSITIVITY_DEFAULT } from './settings';
+import { press } from './haptics';
 
 const TAP_SLOP = 12;
 /** Rightmost portion of the pad → secondary (right) click */
 const RIGHT_ZONE = 0.28;
+/** Finger travel (pt) per scroll line in two-finger mode. */
+const SCROLL_STEP = 9;
 
 type Props = {
   enabled: boolean;
@@ -20,8 +23,22 @@ type Props = {
   onMove: (dx: number, dy: number) => void;
   onTap: () => void;
   onRightTap?: () => void;
+  /** Lines to scroll; positive follows the fingers moving down (natural scrolling). */
+  onScroll?: (lines: number) => void;
   style?: StyleProp<ViewStyle>;
 };
+
+type Touch = { pageX: number; pageY: number };
+
+function centroid(touches: ReadonlyArray<Touch>) {
+  let x = 0;
+  let y = 0;
+  for (const t of touches) {
+    x += t.pageX;
+    y += t.pageY;
+  }
+  return { x: x / touches.length, y: y / touches.length };
+}
 
 /**
  * Movement uses pageX/pageY so deltas keep flowing when the finger
@@ -34,6 +51,7 @@ export function TouchPad({
   onMove,
   onTap,
   onRightTap,
+  onScroll,
   style,
 }: Props) {
   const enabledRef = useRef(enabled);
@@ -41,12 +59,16 @@ export function TouchPad({
   const onMoveRef = useRef(onMove);
   const onTapRef = useRef(onTap);
   const onRightTapRef = useRef(onRightTap);
+  const onScrollRef = useRef(onScroll);
 
   const lastPage = useRef({ x: 0, y: 0 });
   const startLocalX = useRef(0);
   const remainder = useRef({ x: 0, y: 0 });
   const moved = useRef(false);
   const widthRef = useRef(0);
+  const touchCount = useRef(0);
+  const maxTouches = useRef(0);
+  const scrollRemainder = useRef(0);
 
   const [width, setWidth] = useState(0);
 
@@ -55,6 +77,7 @@ export function TouchPad({
   onMoveRef.current = onMove;
   onTapRef.current = onTap;
   onRightTapRef.current = onRightTap;
+  onScrollRef.current = onScroll;
   widthRef.current = width;
 
   const panResponder = useMemo(
@@ -66,14 +89,40 @@ export function TouchPad({
         onPanResponderGrant: (evt) => {
           moved.current = false;
           remainder.current = { x: 0, y: 0 };
-          const { locationX, pageX, pageY } = evt.nativeEvent;
+          scrollRemainder.current = 0;
+          const { locationX, pageX, pageY, touches } = evt.nativeEvent;
           startLocalX.current = locationX;
-          lastPage.current = { x: pageX, y: pageY };
+          touchCount.current = Math.max(1, touches.length);
+          maxTouches.current = touchCount.current;
+          lastPage.current = touches.length > 1 ? centroid(touches) : { x: pageX, y: pageY };
         },
         onPanResponderMove: (evt, gestureState) => {
           if (!enabledRef.current) return;
 
-          const { pageX, pageY } = evt.nativeEvent;
+          const { touches } = evt.nativeEvent;
+          const count = Math.max(1, touches.length);
+          maxTouches.current = Math.max(maxTouches.current, count);
+          const point = count > 1 ? centroid(touches) : { x: evt.nativeEvent.pageX, y: evt.nativeEvent.pageY };
+          if (count !== touchCount.current) {
+            // A finger landed or lifted: re-anchor so the centroid jump isn't read as motion.
+            touchCount.current = count;
+            lastPage.current = point;
+            return;
+          }
+
+          if (count > 1) {
+            scrollRemainder.current += point.y - lastPage.current.y;
+            lastPage.current = point;
+            const lines = Math.trunc(scrollRemainder.current / SCROLL_STEP);
+            if (lines !== 0) {
+              scrollRemainder.current -= lines * SCROLL_STEP;
+              moved.current = true;
+              onScrollRef.current?.(lines);
+            }
+            return;
+          }
+
+          const { x: pageX, y: pageY } = point;
           const gain = sensitivityRef.current;
           remainder.current.x += (pageX - lastPage.current.x) * gain;
           remainder.current.y += (pageY - lastPage.current.y) * gain;
@@ -99,8 +148,10 @@ export function TouchPad({
 
           const w = widthRef.current;
           const inRight = w > 0 && startLocalX.current >= w * (1 - RIGHT_ZONE);
+          const twoFinger = maxTouches.current > 1;
 
-          if (inRight && onRightTapRef.current) {
+          press();
+          if ((inRight || twoFinger) && onRightTapRef.current) {
             onRightTapRef.current();
           } else {
             onTapRef.current();
@@ -133,7 +184,7 @@ export function TouchPad({
       <View style={styles.gridH} pointerEvents="none" />
       <View style={styles.gridV} pointerEvents="none" />
       <Text style={styles.hint} pointerEvents="none">
-        tap left = click · tap R = right-click
+        tap = click · two fingers = scroll{'\n'}two-finger tap or R = right-click
       </Text>
     </View>
   );
@@ -185,6 +236,7 @@ const styles = StyleSheet.create({
   hint: {
     color: 'rgba(160, 148, 128, 0.55)',
     fontSize: 11,
+    lineHeight: 18,
     letterSpacing: 1.0,
     textTransform: 'uppercase',
     textAlign: 'center',

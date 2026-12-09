@@ -11,6 +11,10 @@ import {
   Keyboard,
 } from 'react-native';
 import { TouchPad } from './TouchPad';
+import { GestureSurface } from './GestureSurface';
+import { PlayPauseIcon, SeekIcon, VolumeIcon } from './icons';
+import { useRepeatPress } from './useRepeatPress';
+import { press, thud } from './haptics';
 
 if (Platform.OS === 'android' && UIManager.setLayoutAnimationEnabledExperimental) {
   UIManager.setLayoutAnimationEnabledExperimental(true);
@@ -22,27 +26,30 @@ const AMBER_LINE = 'rgba(212, 162, 76, 0.28)';
 const INK = 'rgba(18, 14, 10, 0.88)';
 const CREAM = 'rgba(244, 228, 198, 0.94)';
 const CREAM_DIM = 'rgba(180, 160, 130, 0.72)';
-const GREEN = '#00e676';
-const RED = '#ff3d00';
+const EMBER = '#e0684a';
 
 type BtnState = 'ok' | 'error';
 export type VideoPlayToolId = 'none' | 'trackpad' | 'type';
 
 type Props = {
   connected: boolean;
+  macName?: string | null;
+  activeApp?: string | null;
+  /** Short-lived failure message from the Mac, shown in the status strip. */
+  notice?: string | null;
   trackpadSensitivity?: number;
   tool: VideoPlayToolId;
   onToolChange: (tool: VideoPlayToolId) => void;
   btnStates: Record<string, BtnState>;
-  onAction: (id: string, payload?: Record<string, unknown>) => void;
+  /** `feedbackKey` names the button that should flash on ack when the id alone is ambiguous. */
+  onAction: (id: string, payload?: Record<string, unknown>, feedbackKey?: string) => void;
   onPointerMove: (dx: number, dy: number) => void;
 };
 
 const POINTER_CONTROLS = [
   { id: 'pointer-click-left', label: 'Click', key: 'pointer-click-left' },
   { id: 'pointer-click-right', label: 'Right', key: 'pointer-click-right' },
-  { id: 'pointer-scroll', label: '▲', payload: { dy: 4 }, key: 'scroll-up' },
-  { id: 'pointer-scroll', label: '▼', payload: { dy: -4 }, key: 'scroll-down' },
+  { id: 'type-key', label: 'Esc', payload: { key: 'escape' }, key: 'type-key-escape' },
 ] as const;
 
 function stateStyle(state?: BtnState) {
@@ -53,6 +60,9 @@ function stateStyle(state?: BtnState) {
 
 export function VideoPlayScreen({
   connected,
+  macName,
+  activeApp,
+  notice,
   trackpadSensitivity,
   tool,
   onToolChange,
@@ -69,10 +79,33 @@ export function VideoPlayScreen({
     Keyboard.dismiss();
   }
 
+  function fire(id: string, payload?: Record<string, unknown>) {
+    if (!connected) return;
+    onAction(id, payload);
+  }
+
+  const seekBack = useRepeatPress(() => {
+    press();
+    fire('video-seek-back');
+  });
+  const seekForward = useRepeatPress(() => {
+    press();
+    fire('video-seek-forward');
+  });
+  const volumeDown = useRepeatPress(() => {
+    press();
+    fire('volume-down');
+  });
+  const volumeUp = useRepeatPress(() => {
+    press();
+    fire('volume-up');
+  });
+
   function toggleTool(next: VideoPlayToolId) {
     LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
     const closing = tool === next;
     if (closing || next !== 'type') dismissKeyboard();
+    press();
     onToolChange(closing ? 'none' : next);
   }
 
@@ -101,8 +134,28 @@ export function VideoPlayScreen({
     dismissKeyboard();
   }
 
+  const iconColor = connected ? CREAM : CREAM_DIM;
+
   return (
     <View style={styles.root}>
+      <View style={styles.status} accessibilityLiveRegion="polite">
+        <View style={[styles.statusDot, connected ? styles.statusDotOn : styles.statusDotOff]} />
+        {connected ? (
+          <Text style={styles.statusText} numberOfLines={1}>
+            <Text style={styles.statusMac}>{macName || 'Mac'}</Text>
+            {notice ? (
+              <Text style={styles.statusNotice}>{`  ·  ${notice}`}</Text>
+            ) : activeApp ? (
+              <Text>{`  ·  ${activeApp}`}</Text>
+            ) : null}
+          </Text>
+        ) : (
+          <Text style={[styles.statusText, styles.statusNotice]} numberOfLines={1}>
+            Mac unreachable · reconnecting…
+          </Text>
+        )}
+      </View>
+
       {tool === 'trackpad' ? (
         <View style={styles.trackpadPanel}>
           <TouchPad
@@ -111,6 +164,7 @@ export function VideoPlayScreen({
             onMove={onPointerMove}
             onTap={() => onAction('pointer-click-left')}
             onRightTap={() => onAction('pointer-click-right')}
+            onScroll={(lines) => onAction('pointer-scroll', { dy: lines })}
             style={styles.touchPad}
           />
           <View style={styles.pointerRow}>
@@ -125,7 +179,10 @@ export function VideoPlayScreen({
                     !connected && styles.keyDisabled,
                     pressed && styles.keyPressed,
                   ]}
-                  onPress={() => onAction(control.id, control.payload)}
+                  onPress={() => {
+                    press();
+                    onAction(control.id, 'payload' in control ? control.payload : undefined);
+                  }}
                   disabled={!connected}
                 >
                   <Text style={styles.sideKeyLabel}>{control.label}</Text>
@@ -167,7 +224,14 @@ export function VideoPlayScreen({
         </View>
       ) : null}
 
-      {tool !== 'trackpad' ? (
+      {tool === 'none' ? (
+        <GestureSurface
+          enabled={connected}
+          onSeek={(dir) => fire(dir > 0 ? 'video-seek-forward' : 'video-seek-back')}
+          onVolume={(dir) => fire(dir > 0 ? 'volume-up' : 'volume-down')}
+          onTap={() => fire('video-play-pause')}
+        />
+      ) : tool === 'type' ? (
         <Pressable style={styles.flexGrow} onPress={dismissKeyboard} accessible={false} />
       ) : null}
 
@@ -179,13 +243,16 @@ export function VideoPlayScreen({
             !connected && styles.keyDisabled,
             pressed && styles.keyPressed,
           ]}
-          onPress={() => {
+          onPressIn={() => {
             dismissKeyboard();
-            onAction('video-seek-back');
+            seekBack.onPressIn();
           }}
+          onPressOut={seekBack.onPressOut}
           disabled={!connected}
+          accessibilityLabel="Back 5 seconds"
         >
-          <Text style={styles.seekLabel}>−5</Text>
+          <SeekIcon direction={-1} color={iconColor} />
+          <Text style={styles.seekLabel}>5</Text>
         </Pressable>
 
         <Pressable
@@ -197,11 +264,13 @@ export function VideoPlayScreen({
           ]}
           onPress={() => {
             dismissKeyboard();
+            thud();
             onAction('video-play-pause');
           }}
           disabled={!connected}
+          accessibilityLabel="Play or pause"
         >
-          <Text style={styles.playLabel}>⏯</Text>
+          <PlayPauseIcon color={iconColor} />
         </Pressable>
 
         <Pressable
@@ -211,13 +280,16 @@ export function VideoPlayScreen({
             !connected && styles.keyDisabled,
             pressed && styles.keyPressed,
           ]}
-          onPress={() => {
+          onPressIn={() => {
             dismissKeyboard();
-            onAction('video-seek-forward');
+            seekForward.onPressIn();
           }}
+          onPressOut={seekForward.onPressOut}
           disabled={!connected}
+          accessibilityLabel="Forward 5 seconds"
         >
-          <Text style={styles.seekLabel}>+5</Text>
+          <SeekIcon direction={1} color={iconColor} />
+          <Text style={styles.seekLabel}>5</Text>
         </Pressable>
       </View>
 
@@ -229,13 +301,15 @@ export function VideoPlayScreen({
             !connected && styles.keyDisabled,
             pressed && styles.keyPressed,
           ]}
-          onPress={() => {
+          onPressIn={() => {
             dismissKeyboard();
-            onAction('volume-down');
+            volumeDown.onPressIn();
           }}
+          onPressOut={volumeDown.onPressOut}
           disabled={!connected}
+          accessibilityLabel="Volume down"
         >
-          <Text style={styles.volLabel}>−</Text>
+          <VolumeIcon kind="down" color={iconColor} />
         </Pressable>
         <Pressable
           style={({ pressed }) => [
@@ -247,11 +321,13 @@ export function VideoPlayScreen({
           ]}
           onPress={() => {
             dismissKeyboard();
+            press();
             onAction('mute');
           }}
           disabled={!connected}
+          accessibilityLabel="Mute"
         >
-          <Text style={styles.volLabelMid}>Mute</Text>
+          <VolumeIcon kind="mute" color={iconColor} />
         </Pressable>
         <Pressable
           style={({ pressed }) => [
@@ -260,13 +336,15 @@ export function VideoPlayScreen({
             !connected && styles.keyDisabled,
             pressed && styles.keyPressed,
           ]}
-          onPress={() => {
+          onPressIn={() => {
             dismissKeyboard();
-            onAction('volume-up');
+            volumeUp.onPressIn();
           }}
+          onPressOut={volumeUp.onPressOut}
           disabled={!connected}
+          accessibilityLabel="Volume up"
         >
-          <Text style={styles.volLabel}>+</Text>
+          <VolumeIcon kind="up" color={iconColor} />
         </Pressable>
       </View>
 
@@ -298,12 +376,30 @@ export function VideoPlayScreen({
         <Pressable
           style={({ pressed }) => [
             styles.toolChip,
+            stateStyle(btnStates.fullscreen),
+            !connected && styles.keyDisabled,
+            pressed && styles.keyPressed,
+          ]}
+          onPress={() => {
+            dismissKeyboard();
+            press();
+            onAction('type-text', { text: 'f' }, 'fullscreen');
+          }}
+          disabled={!connected}
+          accessibilityLabel="Toggle fullscreen in the video player"
+        >
+          <Text style={styles.toolChipText}>Fullscreen</Text>
+        </Pressable>
+        <Pressable
+          style={({ pressed }) => [
+            styles.toolChip,
             stateStyle(btnStates['window-to-main']),
             !connected && styles.keyDisabled,
             pressed && styles.keyPressed,
           ]}
           onPress={() => {
             dismissKeyboard();
+            press();
             onAction('window-to-main', { appName: 'Arc' });
           }}
           disabled={!connected}
@@ -323,6 +419,38 @@ const styles = StyleSheet.create({
     paddingBottom: 10,
     paddingTop: 2,
     gap: 12,
+  },
+  status: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 4,
+    minHeight: 20,
+  },
+  statusDot: {
+    width: 7,
+    height: 7,
+    borderRadius: 4,
+  },
+  statusDotOn: {
+    backgroundColor: AMBER,
+  },
+  statusDotOff: {
+    backgroundColor: EMBER,
+  },
+  statusText: {
+    flex: 1,
+    color: CREAM_DIM,
+    fontSize: 13,
+    letterSpacing: 0.2,
+  },
+  statusMac: {
+    color: CREAM,
+    fontWeight: '600',
+  },
+  statusNotice: {
+    color: EMBER,
+    fontWeight: '600',
   },
   trackpadPanel: {
     flex: 1,
@@ -397,12 +525,14 @@ const styles = StyleSheet.create({
     backgroundColor: INK,
     alignItems: 'center',
     justifyContent: 'center',
+    gap: 2,
   },
   seekLabel: {
-    color: CREAM,
-    fontSize: 28,
-    fontWeight: '600',
+    color: CREAM_DIM,
+    fontSize: 13,
+    fontWeight: '700',
     letterSpacing: 0.5,
+    fontVariant: ['tabular-nums'],
   },
   playKey: {
     width: 118,
@@ -417,12 +547,6 @@ const styles = StyleSheet.create({
   playKeyPressed: {
     backgroundColor: 'rgba(212, 162, 76, 0.34)',
     transform: [{ scale: 0.97 }],
-  },
-  playLabel: {
-    color: CREAM,
-    fontSize: 40,
-    fontWeight: '400',
-    marginTop: -2,
   },
   volumeRow: {
     flexDirection: 'row',
@@ -441,20 +565,9 @@ const styles = StyleSheet.create({
   volKeyMid: {
     flex: 1.15,
   },
-  volLabel: {
-    color: CREAM,
-    fontSize: 28,
-    fontWeight: '500',
-  },
-  volLabelMid: {
-    color: CREAM,
-    fontSize: 16,
-    fontWeight: '600',
-    letterSpacing: 0.4,
-  },
   toolRow: {
     flexDirection: 'row',
-    gap: 8,
+    gap: 6,
     paddingTop: 2,
   },
   toolChip: {
@@ -466,6 +579,7 @@ const styles = StyleSheet.create({
     backgroundColor: 'rgba(18, 14, 10, 0.55)',
     alignItems: 'center',
     justifyContent: 'center',
+    paddingHorizontal: 4,
   },
   toolChipOn: {
     borderColor: 'rgba(212, 162, 76, 0.5)',
@@ -473,7 +587,7 @@ const styles = StyleSheet.create({
   },
   toolChipText: {
     color: CREAM_DIM,
-    fontSize: 14,
+    fontSize: 13,
     fontWeight: '600',
   },
   toolChipTextOn: {
@@ -483,12 +597,12 @@ const styles = StyleSheet.create({
     opacity: 0.82,
   },
   keyOk: {
-    borderColor: GREEN,
-    backgroundColor: 'rgba(0, 40, 25, 0.75)',
+    borderColor: 'rgba(232, 196, 120, 0.9)',
+    backgroundColor: 'rgba(60, 44, 18, 0.85)',
   },
   keyError: {
-    borderColor: RED,
-    backgroundColor: 'rgba(50, 10, 5, 0.75)',
+    borderColor: EMBER,
+    backgroundColor: 'rgba(56, 18, 10, 0.82)',
   },
   keyDisabled: {
     opacity: 0.35,

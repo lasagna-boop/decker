@@ -24,6 +24,7 @@ import {
   loadTrackpadSensitivity,
   saveTrackpadSensitivity,
 } from './settings';
+import { fail } from './haptics';
 
 const CYAN = '#00e5ff';
 const GREEN = '#00e676';
@@ -118,6 +119,22 @@ export function ButtonGrid({
   const [activePresetSlotIdx, setActivePresetSlotIdx] = useState<number | null>(null);
   const [activePresetAppName, setActivePresetAppName] = useState('');
   const [activeAppName, setActiveAppName] = useState<string | null>(null);
+  const [macName, setMacName] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const noticeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  function showNotice(message: string) {
+    setNotice(message);
+    if (noticeTimer.current) clearTimeout(noticeTimer.current);
+    noticeTimer.current = setTimeout(() => setNotice(null), 3500);
+  }
+
+  useEffect(
+    () => () => {
+      if (noticeTimer.current) clearTimeout(noticeTimer.current);
+    },
+    []
+  );
 
   // open apps state
   const [openApps, setOpenApps] = useState<string[]>([]);
@@ -169,10 +186,16 @@ export function ButtonGrid({
 
   const onMessage = useCallback((msg: WSMessage) => {
     if (msg.type === 'hello' && typeof msg.name === 'string' && msg.name.trim()) {
+      setMacName(msg.name.trim());
       onMacName?.(msg.name.trim());
       return;
     }
     if (msg.type === 'ack') {
+      if (!msg.ok) {
+        fail();
+        const reason = typeof msg.error === 'string' && msg.error ? msg.error : 'no response';
+        showNotice(`didn't work: ${reason.split('\n')[0].slice(0, 60)}`);
+      }
       if (typeof msg.reqId === 'string') {
         const state: BtnState = msg.ok ? 'ok' : 'error';
         if (msg.reqId.startsWith('video:')) {
@@ -321,9 +344,15 @@ export function ButtonGrid({
     });
   }
 
-  function handleVideoAction(actionId: string, payload?: Record<string, unknown>) {
+  function handleVideoAction(
+    actionId: string,
+    payload?: Record<string, unknown>,
+    feedbackKey?: string
+  ) {
     let reqKey = actionId;
-    if (actionId === 'pointer-scroll') {
+    if (feedbackKey) {
+      reqKey = feedbackKey;
+    } else if (actionId === 'pointer-scroll') {
       reqKey = Number(payload?.dy) > 0 ? 'scroll-up' : 'scroll-down';
     } else if (actionId === 'type-key' && payload?.key) {
       reqKey = `type-key-${String(payload.key)}`;
@@ -444,6 +473,9 @@ export function ButtonGrid({
         {screen === 'videoplay' ? (
           <VideoPlayScreen
             connected={connected}
+            macName={macName}
+            activeApp={activeAppName}
+            notice={notice}
             trackpadSensitivity={trackpadSensitivity}
             tool={videoPlayTool}
             onToolChange={setVideoPlayTool}
