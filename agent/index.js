@@ -111,45 +111,6 @@ async function pressMedia(kind) {
   await runPointer(['media', String(kind)]);
 }
 
-/**
- * Bring a browser/player to the front before Space/arrows.
- * `tell app to activate` does not need keystroke TCC.
- */
-async function activateVideoTarget() {
-  const apps = [
-    'Arc',
-    'Dia',
-    'Google Chrome',
-    'Chromium',
-    'Safari',
-    'Firefox',
-    'IINA',
-    'VLC',
-    'QuickTime Player',
-    'Netflix',
-    'tv',
-  ];
-  for (const app of apps) {
-    const safe = escapeAppleScriptString(app);
-    try {
-      const out = await runAppleScript([
-        `if application "${safe}" is running then`,
-        `tell application "${safe}" to activate`,
-        'delay 0.08',
-        `return "${safe}"`,
-        'end if',
-      ]);
-      if (String(out || '').trim()) {
-        logEvent('…', C.yellow, `video focus → ${safe}`);
-        return safe;
-      }
-    } catch {
-      // try next candidate
-    }
-  }
-  return null;
-}
-
 function appleKeyLine(keyCode, mods) {
   if (!mods.length) return `key code ${keyCode}`;
   const mapped = mods
@@ -171,12 +132,16 @@ async function pressFrontmostKeyAppleScript(keyCode, mods = []) {
 }
 
 async function videoKey(keyCode, { media } = {}) {
-  await activateVideoTarget();
+  // One command only. Media key + Space both toggle play/pause, so sending
+  // both looks like "play then immediately pause". Don't steal focus to Arc
+  // (or any browser): Now Playing already targets the tab that is actually
+  // playing, even if another window is in front.
   if (media) {
     try {
       await pressMedia(media);
+      return;
     } catch (error) {
-      logEvent('…', C.yellow, `media ${media} failed: ${error.message}`);
+      logEvent('…', C.yellow, `media ${media} failed, key fallback: ${error.message}`);
     }
   }
   await pressFrontmostKey(keyCode);
@@ -861,6 +826,7 @@ const REMOTE_HTTP_ACTIONS = new Set([
   'volume-down',
   'mute',
 ]);
+let lastPlayPauseAt = 0;
 
 function handleRemoteHttp(req, res) {
   const id = decodeURIComponent(req.url.slice('/remote/'.length).split('?')[0]);
@@ -878,6 +844,12 @@ function handleRemoteHttp(req, res) {
     return;
   }
   const addr = shortAddr(req.socket?.remoteAddress);
+  const now = Date.now();
+  if (id === 'video-play-pause' && now - lastPlayPauseAt < 500) {
+    reply(200, { ok: true, deduped: true });
+    return;
+  }
+  if (id === 'video-play-pause') lastPlayPauseAt = now;
   actions[id]({})
     .then(() => {
       reply(200, { ok: true });
