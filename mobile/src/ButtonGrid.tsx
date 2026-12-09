@@ -120,6 +120,7 @@ export function ButtonGrid({
   const [activePresetSlotIdx, setActivePresetSlotIdx] = useState<number | null>(null);
   const [activePresetAppName, setActivePresetAppName] = useState('');
   const [activeAppName, setActiveAppName] = useState<string | null>(null);
+  const [videoLabel, setVideoLabel] = useState<string | null>(null);
   const [macName, setMacName] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const noticeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -246,6 +247,8 @@ export function ButtonGrid({
       setInstalledApps(apps);
     } else if (msg.type === 'active_app') {
       setActiveAppName(typeof msg.appName === 'string' ? msg.appName : null);
+    } else if (msg.type === 'active_video') {
+      setVideoLabel(typeof msg.label === 'string' && msg.label.trim() ? msg.label : null);
     } else if (msg.type === 'open_apps') {
       const apps = (msg.apps as string[]) ?? [];
       setOpenApps(apps);
@@ -503,7 +506,7 @@ export function ButtonGrid({
           <VideoPlayScreen
             connected={connected}
             macName={macName}
-            activeApp={activeAppName}
+            activeApp={videoLabel || activeAppName}
             notice={notice}
             trackpadSensitivity={trackpadSensitivity}
             tool={videoPlayTool}

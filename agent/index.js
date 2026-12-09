@@ -131,20 +131,262 @@ async function pressFrontmostKeyAppleScript(keyCode, mods = []) {
   ]);
 }
 
-async function videoKey(keyCode, { media } = {}) {
-  // One command only. Media key + Space both toggle play/pause, so sending
-  // both looks like "play then immediately pause". Don't steal focus to Arc
-  // (or any browser): Now Playing already targets the tab that is actually
-  // playing, even if another window is in front.
-  if (media) {
+const VIDEO_BROWSERS = [
+  { name: 'Google Chrome', dialect: 'chrome' },
+  { name: 'Dia', dialect: 'chrome' },
+  { name: 'Arc', dialect: 'arc' },
+  { name: 'Safari', dialect: 'safari' },
+  { name: 'Brave Browser', dialect: 'chrome' },
+  { name: 'Microsoft Edge', dialect: 'chrome' },
+  { name: 'Chromium', dialect: 'chrome' },
+];
+const VIDEO_PLAYERS = ['IINA', 'VLC', 'QuickTime Player', 'mpv'];
+
+function isVideoUrl(url) {
+  const u = String(url || '').toLowerCase();
+  if (!/^https?:\/\//.test(u)) return false;
+  if (/youtube\.com\/(watch|shorts|embed|live)\b/.test(u) || /youtu\.be\//.test(u)) return true;
+  if (/netflix\.com\/(watch|title)/.test(u)) return true;
+  if (/kinopoisk\.(ru|com)\/(film|series|watch)/.test(u)) return true;
+  if (/twitch\.tv\/(videos\/|[^/]+\/?(\?|$))/.test(u)) return true;
+  if (/vimeo\.com\/\d+/.test(u)) return true;
+  if (/(disneyplus|primevideo)\.com/.test(u) && /watch|play|video/.test(u)) return true;
+  if (/tv\.apple\.com/.test(u)) return true;
+  if (/ivi\.(tv|ru)/.test(u)) return true;
+  if (/(okko\.tv|more\.tv|wink\.ru|premier\.one|amediateka)/.test(u)) return true;
+  if (/\/watch(\/|\?)/.test(u) && !/github\.com|gitlab\.com/.test(u)) return true;
+  if (/rutube\.ru\/(video|play)/.test(u)) return true;
+  if (/tiktok\.com\/@.+\/video/.test(u)) return true;
+  if (/instagram\.com\/(reel|p|tv)\//.test(u)) return true;
+  if (/(max\.com|hbomax\.com)\/(video|watch|show)/.test(u)) return true;
+  if (/crunchyroll\.com\/watch/.test(u)) return true;
+  return false;
+}
+
+function parseTabDump(app, raw) {
+  const rows = [];
+  for (const line of String(raw || '').split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    const [windowIndex, tabIndex, active, windowIndexOnScreen, url, ...titleParts] = line.split('\t');
+    const wi = Number(windowIndex);
+    const ti = Number(tabIndex);
+    if (!wi || !ti || !url) continue;
+    rows.push({
+      app,
+      windowIndex: wi,
+      tabIndex: ti,
+      active: active === '1' || active === 'true',
+      windowOrder: Number(windowIndexOnScreen) || wi,
+      url,
+      title: titleParts.join('\t').trim(),
+    });
+  }
+  return rows;
+}
+
+function pickVideoTab(rows, frontmostApp) {
+  const videos = rows.filter((r) => isVideoUrl(r.url));
+  if (!videos.length) return null;
+  const inFront = videos.find((r) => r.app === frontmostApp && r.active && r.windowOrder === 1);
+  if (inFront) return { ...inFront, alreadyFront: true };
+  const active = videos.find((r) => r.active);
+  return { ...(active || videos[0]), alreadyFront: false };
+}
+
+async function listChromeTabs(app) {
+  const safe = escapeAppleScriptString(app);
+  const raw = await runAppleScript([
+    `tell application "${safe}"`,
+    'set out to ""',
+    'set wi to 0',
+    'repeat with w in windows',
+    'set wi to wi + 1',
+    'set ti to 0',
+    'set wix to index of w',
+    'set activeTi to active tab index of w',
+    'repeat with t in tabs of w',
+    'set ti to ti + 1',
+    'try',
+    'set u to URL of t as text',
+    'set ttl to title of t as text',
+    'set act to "0"',
+    'if ti is activeTi then set act to "1"',
+    'set out to out & wi & tab & ti & tab & act & tab & wix & tab & u & tab & ttl & return',
+    'end try',
+    'end repeat',
+    'end repeat',
+    'return out',
+    'end tell',
+  ]);
+  return parseTabDump(app, raw);
+}
+
+async function listSafariTabs() {
+  const raw = await runAppleScript([
+    'tell application "Safari"',
+    'set out to ""',
+    'set wi to 0',
+    'repeat with w in windows',
+    'set wi to wi + 1',
+    'set ti to 0',
+    'set wix to index of w',
+    'repeat with t in tabs of w',
+    'set ti to ti + 1',
+    'try',
+    'set u to URL of t as text',
+    'set ttl to name of t as text',
+    'set act to "0"',
+    'if t is current tab of w then set act to "1"',
+    'set out to out & wi & tab & ti & tab & act & tab & wix & tab & u & tab & ttl & return',
+    'end try',
+    'end repeat',
+    'end repeat',
+    'return out',
+    'end tell',
+  ]);
+  return parseTabDump('Safari', raw);
+}
+
+async function listArcTabs() {
+  const raw = await runAppleScript([
+    'tell application "Arc"',
+    'set out to ""',
+    'set wi to 0',
+    'repeat with w in windows',
+    'set wi to wi + 1',
+    'set ti to 0',
+    'set wix to index of w',
+    'repeat with t in tabs of w',
+    'set ti to ti + 1',
+    'try',
+    'set u to URL of t as text',
+    'set ttl to title of t as text',
+    'set act to "0"',
+    'try',
+    'if t is active tab of w then set act to "1"',
+    'end try',
+    'set out to out & wi & tab & ti & tab & act & tab & wix & tab & u & tab & ttl & return',
+    'end try',
+    'end repeat',
+    'end repeat',
+    'return out',
+    'end tell',
+  ]);
+  return parseTabDump('Arc', raw);
+}
+
+async function focusBrowserTab(tab) {
+  const safe = escapeAppleScriptString(tab.app);
+  if (tab.app === 'Safari') {
+    await runAppleScript([
+      'tell application "Safari"',
+      `set current tab of window ${tab.windowIndex} to tab ${tab.tabIndex} of window ${tab.windowIndex}`,
+      `set index of window ${tab.windowIndex} to 1`,
+      'activate',
+      'end tell',
+    ]);
+    return;
+  }
+  await runAppleScript([
+    `tell application "${safe}"`,
+    `set index of window ${tab.windowIndex} to 1`,
+    `set active tab index of window 1 to ${tab.tabIndex}`,
+    'activate',
+    'end tell',
+  ]);
+}
+
+let videoCache = { at: 0, target: null };
+let onVideoTarget = () => {};
+
+function videoLabel(target) {
+  if (!target) return '';
+  const title = (target.title || '').replace(/\s+-\s+YouTube$/i, '').trim();
+  if (title) return `${title} · ${target.app}`;
+  return target.app;
+}
+
+async function findVideoTarget() {
+  if (Date.now() - videoCache.at < 1200 && videoCache.target) return videoCache.target;
+  const open = await getOpenApplications().catch(() => []);
+  const openSet = new Set(open);
+  const frontmost = await getFrontmostApplication().catch(() => '');
+
+  const rows = [];
+  for (const browser of VIDEO_BROWSERS) {
+    if (!openSet.has(browser.name)) continue;
     try {
-      await pressMedia(media);
-      return;
-    } catch (error) {
-      logEvent('…', C.yellow, `media ${media} failed, key fallback: ${error.message}`);
+      if (browser.dialect === 'safari') rows.push(...(await listSafariTabs()));
+      else if (browser.dialect === 'arc') rows.push(...(await listArcTabs()));
+      else rows.push(...(await listChromeTabs(browser.name)));
+    } catch {
+      // app has no AppleScript dictionary
     }
   }
-  await pressFrontmostKey(keyCode);
+
+  const tab = pickVideoTab(rows, frontmost);
+  if (tab) {
+    videoCache = { at: Date.now(), target: tab };
+    return tab;
+  }
+
+  const player = VIDEO_PLAYERS.find((name) => openSet.has(name));
+  if (player) {
+    const target = {
+      app: player,
+      title: player,
+      url: '',
+      alreadyFront: frontmost === player,
+      player: true,
+    };
+    videoCache = { at: Date.now(), target };
+    return target;
+  }
+
+  videoCache = { at: Date.now(), target: null };
+  return null;
+}
+
+async function ensureVideoFocused() {
+  const target = await findVideoTarget();
+  if (!target) return null;
+  if (target.alreadyFront) return target;
+  if (target.player) {
+    await runAppleScript([
+      `tell application "${escapeAppleScriptString(target.app)}" to activate`,
+    ]);
+  } else {
+    await focusBrowserTab(target);
+  }
+  target.alreadyFront = true;
+  await new Promise((r) => setTimeout(r, 40));
+  return target;
+}
+
+function sendActiveVideo(ws, target) {
+  if (ws.readyState !== ws.OPEN) return;
+  ws.send(JSON.stringify({
+    type: 'active_video',
+    app: target?.app || null,
+    title: target?.title || null,
+    url: target?.url || null,
+    label: target ? videoLabel(target) : null,
+  }));
+}
+
+async function videoKey(keyCode) {
+  // Browser players (YouTube etc.) ignore NX media keys. HID "success" does not
+  // mean the video moved. Find the tab that actually has a video, focus it if
+  // needed, then send Space / arrows into that app.
+  const target = await ensureVideoFocused();
+  if (target) {
+    logEvent('…', C.cyan, `video → ${videoLabel(target)}`);
+    onVideoTarget(target);
+  } else {
+    logEvent('…', C.yellow, 'video → no tab matched, key to frontmost');
+    onVideoTarget(null);
+  }
+  await pressKeyCode(keyCode);
 }
 
 async function pressShortcut(appName, keyCode, mods = []) {
@@ -425,6 +667,7 @@ function sendActiveApp(ws, appName) {
 function startPolling(ws) {
   let lastKey = '';
   let lastFrontmost = '';
+  let lastVideoKey = '';
   let running = true;
 
   async function tickOpenApps() {
@@ -456,6 +699,21 @@ function startPolling(ws) {
     if (running) setTimeout(tickActiveApp, ACTIVE_APP_POLL_MS);
   }
 
+  async function tickVideo() {
+    if (!running || ws.readyState !== ws.OPEN) return;
+    try {
+      const target = await findVideoTarget();
+      const key = target ? `${target.app}|${target.url}` : '';
+      if (key !== lastVideoKey) {
+        lastVideoKey = key;
+        sendActiveVideo(ws, target);
+      }
+    } catch {
+      // ignore
+    }
+    if (running) setTimeout(tickVideo, 1500);
+  }
+
   // send immediately on connect, then start polling
   Promise.all([getOpenApplications(), getFrontmostApplication().catch(() => '')])
     .then(([apps, activeApp]) => {
@@ -467,10 +725,12 @@ function startPolling(ws) {
       }
       setTimeout(tickOpenApps, OPEN_APPS_POLL_MS);
       setTimeout(tickActiveApp, ACTIVE_APP_POLL_MS);
+      setTimeout(tickVideo, 400);
     })
     .catch(() => {
       setTimeout(tickOpenApps, OPEN_APPS_POLL_MS);
       setTimeout(tickActiveApp, ACTIVE_APP_POLL_MS);
+      setTimeout(tickVideo, 400);
     });
 
   return () => { running = false; };
@@ -665,16 +925,15 @@ actions['window-to-main'] = async ({ appName } = {}) => {
 };
 
 actions['video-play-pause'] = async () => {
-  // Media key reaches Now Playing; Space hits in-page players once browser is frontmost.
-  await videoKey(49, { media: 'play' });
+  await videoKey(49); // Space
 };
 
 actions['video-seek-back'] = async () => {
-  await videoKey(123, { media: 'rewind' });
+  await videoKey(123); // left arrow
 };
 
 actions['video-seek-forward'] = async () => {
-  await videoKey(124, { media: 'fast' });
+  await videoKey(124); // right arrow
 };
 
 actions['pointer-click-left'] = async () => {
@@ -879,6 +1138,10 @@ const server = http.createServer((req, res) => {
 // --- WebSocket server ---
 const wss = new WebSocketServer({ server });
 const clients = new Set();
+
+onVideoTarget = (target) => {
+  for (const client of clients) sendActiveVideo(client, target);
+};
 
 function broadcastPeers() {
   const msg = JSON.stringify({ type: 'peers', count: clients.size });
