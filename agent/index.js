@@ -133,7 +133,7 @@ async function pressFrontmostKeyAppleScript(keyCode, mods = []) {
 
 const VIDEO_BROWSERS = [
   { name: 'Google Chrome', dialect: 'chrome' },
-  { name: 'Dia', dialect: 'chrome' },
+  { name: 'Dia', dialect: 'dia' },
   { name: 'Arc', dialect: 'arc' },
   { name: 'Safari', dialect: 'safari' },
   { name: 'Brave Browser', dialect: 'chrome' },
@@ -145,7 +145,7 @@ const VIDEO_PLAYERS = ['IINA', 'VLC', 'QuickTime Player', 'mpv'];
 function isVideoUrl(url) {
   const u = String(url || '').toLowerCase();
   if (!/^https?:\/\//.test(u)) return false;
-  if (/youtube\.com\/(watch|shorts|embed|live)\b/.test(u) || /youtu\.be\//.test(u)) return true;
+  if (/youtube\.com|youtu\.be/.test(u)) return true;
   if (/netflix\.com\/(watch|title)/.test(u)) return true;
   if (/kinopoisk\.(ru|com)\/(film|series|watch)/.test(u)) return true;
   if (/twitch\.tv\/(videos\/|[^/]+\/?(\?|$))/.test(u)) return true;
@@ -191,6 +191,19 @@ function pickVideoTab(rows, frontmostApp) {
   if (inFront) return { ...inFront, alreadyFront: true };
   const active = videos.find((r) => r.active);
   return { ...(active || videos[0]), alreadyFront: false };
+}
+
+async function listActiveTabOnly(app) {
+  const safe = escapeAppleScriptString(app);
+  const raw = await runAppleScript([
+    `tell application "${safe}"`,
+    'if (count of windows) is 0 then return ""',
+    'set u to URL of active tab of front window as text',
+    'set ttl to title of active tab of front window as text',
+    'return "1" & tab & "1" & tab & "1" & tab & "1" & tab & u & tab & ttl',
+    'end tell',
+  ]);
+  return parseTabDump(app, raw);
 }
 
 async function listChromeTabs(app) {
@@ -277,6 +290,12 @@ async function listArcTabs() {
 
 async function focusBrowserTab(tab) {
   const safe = escapeAppleScriptString(tab.app);
+  if (tab.app === 'Dia') {
+    await runAppleScript([
+      'tell application "Dia" to activate',
+    ]);
+    return;
+  }
   if (tab.app === 'Safari') {
     await runAppleScript([
       'tell application "Safari"',
@@ -318,9 +337,14 @@ async function findVideoTarget() {
     try {
       if (browser.dialect === 'safari') rows.push(...(await listSafariTabs()));
       else if (browser.dialect === 'arc') rows.push(...(await listArcTabs()));
+      else if (browser.dialect === 'dia') rows.push(...(await listActiveTabOnly(browser.name)));
       else rows.push(...(await listChromeTabs(browser.name)));
     } catch {
-      // app has no AppleScript dictionary
+      try {
+        rows.push(...(await listActiveTabOnly(browser.name)));
+      } catch {
+        // app has no AppleScript dictionary
+      }
     }
   }
 
