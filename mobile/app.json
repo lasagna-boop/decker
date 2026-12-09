@@ -8,6 +8,7 @@
     "ios": {
       "supportsTablet": false,
       "bundleIdentifier": "com.decker.latency",
+      "appleTeamId": "52R3B5LRMS",
       "infoPlist": {
         "NSLocalNetworkUsageDescription": "Decker needs local network access to discover your Mac on the same Wi-Fi.",
         "NSSupportsLiveActivities": true
