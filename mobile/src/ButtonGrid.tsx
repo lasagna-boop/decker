@@ -25,6 +25,7 @@ import {
   saveTrackpadSensitivity,
 } from './settings';
 import { fail } from './haptics';
+import { LockScreenRemote } from '../modules/decker-live-activity';
 
 const CYAN = '#00e5ff';
 const GREEN = '#00e676';
@@ -278,6 +279,22 @@ export function ButtonGrid({
     },
   });
 
+  const lockScreenStarted = useRef(false);
+  useEffect(() => {
+    if (connected && macName) {
+      LockScreenRemote.start(macName, url.replace(/^ws(s?):/, 'http$1:'), activeAppName ?? '');
+      lockScreenStarted.current = true;
+    } else if (!connected && lockScreenStarted.current) {
+      LockScreenRemote.update(activeAppName ?? '', false);
+    }
+  }, [connected, macName, activeAppName, url]);
+
+  function disconnect() {
+    LockScreenRemote.end();
+    lockScreenStarted.current = false;
+    onDisconnect();
+  }
+
   useEffect(() => {
     const apps = launcherSlots.filter((app): app is string => Boolean(app));
     if (!connected || apps.length === 0) return;
@@ -420,7 +437,7 @@ export function ButtonGrid({
             <Text style={[styles.title, !connected && styles.titleOffline]}>DECKER</Text>
           </View>
           <View style={styles.headerSide}>
-            <TouchableOpacity onPress={onDisconnect} style={styles.disconnectBtn}>
+            <TouchableOpacity onPress={disconnect} style={styles.disconnectBtn}>
               <Text style={styles.disconnectText}>✕</Text>
             </TouchableOpacity>
           </View>

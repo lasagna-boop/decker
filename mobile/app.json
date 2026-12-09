@@ -9,11 +9,13 @@
       "supportsTablet": false,
       "bundleIdentifier": "com.decker.latency",
       "infoPlist": {
-        "NSLocalNetworkUsageDescription": "Decker needs local network access to discover your Mac on the same Wi-Fi."
+        "NSLocalNetworkUsageDescription": "Decker needs local network access to discover your Mac on the same Wi-Fi.",
+        "NSSupportsLiveActivities": true
       }
     },
     "plugins": [
-      "expo-status-bar"
+      "expo-status-bar",
+      "@bacons/apple-targets"
     ]
   }
 }
