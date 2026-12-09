@@ -850,11 +850,54 @@ function getLocalIP() {
   return '127.0.0.1';
 }
 
-// --- HTTP server (health + WS upgrade) ---
+// Lock Screen / Dynamic Island buttons run as short background App Intents on the
+// phone, which can't hold the WebSocket open — they POST here instead. Media
+// actions only: this endpoint must never reach launch-app or anything shell-shaped.
+const REMOTE_HTTP_ACTIONS = new Set([
+  'video-play-pause',
+  'video-seek-back',
+  'video-seek-forward',
+  'volume-up',
+  'volume-down',
+  'mute',
+]);
+
+function handleRemoteHttp(req, res) {
+  const id = decodeURIComponent(req.url.slice('/remote/'.length).split('?')[0]);
+  const reply = (status, body) => {
+    res.writeHead(status, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(body));
+  };
+  // Browsers always send Origin on cross-site POSTs; the iOS intent never does.
+  if (req.method !== 'POST' || req.headers.origin) {
+    reply(403, { ok: false, error: 'forbidden' });
+    return;
+  }
+  if (!REMOTE_HTTP_ACTIONS.has(id)) {
+    reply(404, { ok: false, error: 'unknown action' });
+    return;
+  }
+  const addr = shortAddr(req.socket?.remoteAddress);
+  actions[id]({})
+    .then(() => {
+      reply(200, { ok: true });
+      logEvent('✓', C.green, `lock-screen ${C.bold}${id}${C.reset} by ${addr}`);
+    })
+    .catch((error) => {
+      reply(500, { ok: false, error: error.message });
+      logEvent('!', C.red, `lock-screen ${id} failed: ${error.message}`);
+    });
+}
+
+// --- HTTP server (health + lock-screen remote + WS upgrade) ---
 const server = http.createServer((req, res) => {
   if (req.method === 'GET' && req.url === '/health') {
     res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
     res.end(JSON.stringify({ status: 'ok', port: PORT, name: macDisplayName }));
+    return;
+  }
+  if (req.url && req.url.startsWith('/remote/')) {
+    handleRemoteHttp(req, res);
     return;
   }
   res.writeHead(404);
