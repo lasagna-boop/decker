@@ -279,19 +279,31 @@ export function ButtonGrid({
     },
   });
 
-  const lockScreenStarted = useRef(false);
-  useEffect(() => {
-    if (connected && macName) {
-      LockScreenRemote.start(macName, url.replace(/^ws(s?):/, 'http$1:'), activeAppName ?? '');
-      lockScreenStarted.current = true;
-    } else if (!connected && lockScreenStarted.current) {
-      LockScreenRemote.update(activeAppName ?? '', false);
+  const [lockScreenOn, setLockScreenOn] = useState(false);
+
+  function lockScreenHost() {
+    return url.replace(/^ws(s?):/, 'http$1:');
+  }
+
+  function toggleLockScreen() {
+    if (lockScreenOn) {
+      LockScreenRemote.end();
+      setLockScreenOn(false);
+      return;
     }
-  }, [connected, macName, activeAppName, url]);
+    if (!connected) return;
+    LockScreenRemote.start(macName || 'Mac', lockScreenHost(), activeAppName ?? '');
+    setLockScreenOn(true);
+  }
+
+  useEffect(() => {
+    if (!lockScreenOn) return;
+    LockScreenRemote.update(activeAppName ?? '', connected);
+  }, [activeAppName, connected, lockScreenOn]);
 
   function disconnect() {
     LockScreenRemote.end();
-    lockScreenStarted.current = false;
+    setLockScreenOn(false);
     onDisconnect();
   }
 
@@ -499,6 +511,8 @@ export function ButtonGrid({
             btnStates={videoBtnStates}
             onAction={handleVideoAction}
             onPointerMove={handlePointerMove}
+            lockScreenOn={lockScreenOn}
+            onToggleLockScreen={toggleLockScreen}
           />
         ) : screen === 'settings' ? (
           <SettingsScreen

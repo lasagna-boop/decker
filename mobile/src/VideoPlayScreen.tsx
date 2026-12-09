@@ -44,6 +44,8 @@ type Props = {
   /** `feedbackKey` names the button that should flash on ack when the id alone is ambiguous. */
   onAction: (id: string, payload?: Record<string, unknown>, feedbackKey?: string) => void;
   onPointerMove: (dx: number, dy: number) => void;
+  lockScreenOn?: boolean;
+  onToggleLockScreen?: () => void;
 };
 
 const POINTER_CONTROLS = [
@@ -69,6 +71,8 @@ export function VideoPlayScreen({
   btnStates,
   onAction,
   onPointerMove,
+  lockScreenOn = false,
+  onToggleLockScreen,
 }: Props) {
   const [draft, setDraft] = useState('');
   const syncedRef = useRef('');
@@ -393,18 +397,21 @@ export function VideoPlayScreen({
         <Pressable
           style={({ pressed }) => [
             styles.toolChip,
-            stateStyle(btnStates['window-to-main']),
+            lockScreenOn && styles.toolChipOn,
             !connected && styles.keyDisabled,
             pressed && styles.keyPressed,
           ]}
           onPress={() => {
             dismissKeyboard();
             press();
-            onAction('window-to-main', { appName: 'Arc' });
+            onToggleLockScreen?.();
           }}
-          disabled={!connected}
+          disabled={!connected || !onToggleLockScreen}
+          accessibilityLabel="Show remote on the lock screen"
         >
-          <Text style={styles.toolChipText}>Fix win</Text>
+          <Text style={[styles.toolChipText, lockScreenOn && styles.toolChipTextOn]}>
+            Lock
+          </Text>
         </Pressable>
       </View>
     </View>
